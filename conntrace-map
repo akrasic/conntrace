@@ -1,0 +1,1279 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""
+conntrace-map: turn a conntrace JSON log into an interactive traffic map.
+
+Reads the JSON lines written by `conntrace -j -o FILE` and writes one
+self-contained HTML page: the host in the middle with its containers,
+services and processes, the peers that connect in on the left and the
+places it connects out to on the right. Remote addresses are grouped by
+network and port so that a thousand HTTPS peers are one node, not a thousand.
+
+    conntrace-map                                   # default log, ./conntrace-map.html
+    conntrace-map /var/log/conntrace/conntrace.jsonl* -o map.html
+    conntrace-map --since 24h -o today.html
+
+Needs only the Python standard library.
+"""
+import argparse
+import collections
+import datetime
+import gzip
+import ipaddress
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+DEFAULT_LOG = '/var/log/conntrace/conntrace.jsonl'
+
+SERVICES = {
+    20: 'ftp-data', 21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp', 53: 'dns',
+    67: 'dhcp', 68: 'dhcp', 80: 'http', 88: 'kerberos', 110: 'pop3', 111: 'rpcbind',
+    123: 'ntp', 137: 'netbios', 138: 'netbios', 139: 'netbios', 143: 'imap',
+    161: 'snmp', 179: 'bgp', 389: 'ldap', 443: 'https', 445: 'smb', 465: 'smtps',
+    514: 'syslog', 546: 'dhcpv6', 547: 'dhcpv6', 587: 'submission', 631: 'ipp',
+    636: 'ldaps', 853: 'dns-over-tls', 873: 'rsync', 993: 'imaps', 995: 'pop3s',
+    1194: 'openvpn', 1883: 'mqtt', 1900: 'ssdp', 2049: 'nfs', 2375: 'docker',
+    2376: 'docker', 2379: 'etcd', 2380: 'etcd', 3000: 'http-3000', 3306: 'mysql',
+    3389: 'rdp', 3478: 'stun', 4317: 'otlp', 4318: 'otlp', 5000: 'http-5000',
+    5222: 'xmpp', 5353: 'mdns', 5355: 'llmnr', 5432: 'postgres', 5672: 'amqp',
+    5900: 'vnc', 6379: 'redis', 6443: 'kubernetes', 8000: 'http-8000',
+    8080: 'http-8080', 8443: 'https-8443', 8883: 'mqtts', 9000: 'http-9000',
+    9090: 'prometheus', 9092: 'kafka', 9100: 'node-exporter', 9200: 'elasticsearch',
+    10250: 'kubelet', 11211: 'memcached', 27017: 'mongodb', 41641: 'tailscale',
+    51820: 'wireguard',
+}
+SERVICES_UDP = {443: 'quic', 80: 'quic-80'}
+
+CONTAINER_RES = [
+    ('Docker', re.compile(r'docker[-/]([0-9a-f]{64})')),
+    ('Podman', re.compile(r'libpod-([0-9a-f]{64})')),
+    ('containerd', re.compile(r'cri-containerd-([0-9a-f]{64})')),
+    ('CRI-O', re.compile(r'crio-([0-9a-f]{64})')),
+    ('LXC', re.compile(r'/lxc(?:\.payload)?[./]([^/]+)')),
+]
+UNIT_RE = re.compile(r'^/system\.slice/(?:[^/]+\.slice/)*([^/]+)\.(?:service|scope)(?:/|$)')
+USER_RE = re.compile(r'^/user\.slice/')
+
+G_CT, G_UNIT, G_USER, G_OTHER = 'Containers', 'Services', 'User sessions', 'Other processes'
+GROUP_ORDER = [G_CT, G_UNIT, G_USER, G_OTHER]
+SCOPE_LABEL = {
+    'inet': 'Internet',
+    'priv': 'Private networks',
+    'multi': 'Multicast / broadcast',
+    'host': 'This host',
+}
+SCOPE_ORDER = ['inet', 'priv', 'multi', 'host']
+
+
+def service_name(proto, port):
+    if proto == 'udp' and port in SERVICES_UDP:
+        return SERVICES_UDP[port]
+    return SERVICES.get(port)
+
+
+def port_label(proto, port):
+    return '%s/%d' % (proto, port)
+
+
+class Stats:
+    """Totals for one flow, plus the same totals per remote (addr, proto, port)."""
+    __slots__ = ('up', 'down', 'conns', 'open', 'fails', 'rem')
+
+    def __init__(self):
+        self.up = self.down = self.conns = self.open = self.fails = 0
+        self.rem = {}
+
+    def add(self, vals, remkey=None, swap=False):
+        up, down, conns, opn, fails = vals
+        if swap:
+            up, down = down, up
+        self.up += up
+        self.down += down
+        self.conns += conns
+        self.open += opn
+        self.fails += fails
+        if remkey is not None:
+            r = self.rem.get(remkey)
+            if r is None:
+                r = self.rem[remkey] = [0, 0, 0, 0, 0]
+            r[0] += up
+            r[1] += down
+            r[2] += conns
+            r[3] += opn
+            r[4] += fails
+
+    def merge(self, other):
+        self.add((other.up, other.down, other.conns, other.open, other.fails))
+        for k, v in other.rem.items():
+            r = self.rem.get(k)
+            if r is None:
+                self.rem[k] = list(v)
+            else:
+                for i in range(5):
+                    r[i] += v[i]
+
+    def vals(self):
+        return (self.up, self.down, self.conns, self.open, self.fails)
+
+    @property
+    def weight(self):
+        return (self.up + self.down, self.conns + self.fails)
+
+
+class Entity:
+    """Something on this host that owns traffic: a container, unit or process."""
+
+    def __init__(self, kind, group, label):
+        self.kind = kind            # 'ct' | 'unit' | 'proc' | 'fold'
+        self.group = group
+        self.label = label
+        self.runtime = None
+        self.cid = None
+        self.image = None
+        self.cgroup = None
+        self.comms = collections.Counter()
+        self.uids = set()
+        self.pids = set()
+        self.selfstats = Stats()
+        self.members = []           # for folded entities
+
+
+def classify(cgroup, comm, ents):
+    """Map (cgroup path, process name) to an entity key, creating it if new."""
+    cg = cgroup or ''
+    for runtime, rx in CONTAINER_RES:
+        m = rx.search(cg)
+        if m:
+            key = ('ct', m.group(1))
+            if key not in ents:
+                e = ents[key] = Entity('ct', G_CT, '%s %s' % (runtime.lower(), m.group(1)[:12]))
+                e.runtime, e.cid = runtime, m.group(1)
+            return key
+    m = UNIT_RE.match(cg)
+    if m:
+        key = ('unit', m.group(1))
+        if key not in ents:
+            ents[key] = Entity('unit', G_UNIT, m.group(1))
+        return key
+    name = comm or '(unknown)'
+    group = G_USER if USER_RE.match(cg) else G_OTHER
+    key = ('proc', group, name)
+    if key not in ents:
+        ents[key] = Entity('proc', group, name)
+    return key
+
+
+_scope_cache = {}
+
+
+def scope_of(addr):
+    """'loop', 'multi', 'priv' or 'inet' for a textual IP address."""
+    s = _scope_cache.get(addr)
+    if s is not None:
+        return s
+    try:
+        ip = ipaddress.ip_address(addr)
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_unspecified:
+            s = 'loop'
+        elif ip.is_multicast or str(ip) == '255.255.255.255':
+            s = 'multi'
+        elif ip.is_global:
+            s = 'inet'
+        else:
+            s = 'priv'
+    except ValueError:
+        s = 'inet'
+    _scope_cache[addr] = s
+    return s
+
+
+def open_log(path):
+    if path == '-':
+        return sys.stdin
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt', encoding='utf-8', errors='replace')
+    return open(path, 'r', encoding='utf-8', errors='replace')
+
+
+def parse_when(text):
+    """'30m', '24h', '7d', or an ISO date/time (local time if no offset)."""
+    m = re.fullmatch(r'(\d+)([smhdw])', text)
+    if m:
+        unit = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}[m.group(2)]
+        return datetime.datetime.now().astimezone() - datetime.timedelta(seconds=int(m.group(1)) * unit)
+    try:
+        t = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError('not a time: %r (use e.g. 24h, 7d, 2026-11-27 or 2026-11-27T18:00)' % text)
+    return t if t.tzinfo else t.astimezone()
+
+
+def parse_time(text):
+    try:
+        # conntrace writes the offset as +0000; Python before 3.11 only
+        # accepts +00:00.
+        if len(text) > 5 and text[-5] in '+-' and text[-4:].isdigit():
+            text = text[:-2] + ':' + text[-2:]
+        return datetime.datetime.fromisoformat(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def load_names(path):
+    """Lines of 'ID NAME [IMAGE]', as printed by
+    docker ps -a --no-trunc --format '{{.ID}} {{.Names}} {{.Image}}'"""
+    names = {}
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2:
+                names[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else None)
+    return names
+
+
+def query_runtime(tool):
+    """Ask a container runtime on this machine for id -> (name, image)."""
+    names = {}
+    if not shutil.which(tool):
+        return names
+    try:
+        out = subprocess.run(
+            [tool, 'ps', '-a', '--no-trunc', '--format', '{{.ID}}\t{{.Names}}\t{{.Image}}'],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return names
+    if out.returncode != 0:
+        return names
+    for line in out.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 2 and parts[0]:
+            names[parts[0]] = (parts[1].split(',')[0], parts[2] if len(parts) > 2 else None)
+    return names
+
+
+def name_containers(ents, names):
+    for e in ents.values():
+        if e.kind != 'ct':
+            continue
+        hit = names.get(e.cid)
+        if hit is None:
+            for cid, val in names.items():
+                if len(cid) >= 12 and e.cid.startswith(cid):
+                    hit = val
+                    break
+        if hit:
+            e.label, e.image = hit[0], hit[1]
+
+
+def build(args):
+    ents = {}
+    ent_cache = {}
+    agg = {}                        # (ent, dir, proto, port, raddr) -> [up, down, opened, closed, fails]
+    hosts = {}                      # raddr -> hostname
+    laddr_owner = {}                # local address -> set of entity keys
+    listeners = {}                  # (proto, lport) -> Counter(entity key)
+    n_events = n_bad = 0
+    t_first = t_last = None
+
+    for path in args.logs:
+        try:
+            f = open_log(path)
+        except OSError as e:
+            sys.exit('conntrace-map: %s: %s' % (path, e.strerror or e))
+        with f:
+            for line in f:
+                if not line.startswith('{'):
+                    continue
+                try:
+                    r = json.loads(line)
+                    ev, proto, d = r['event'], r['proto'], r['dir']
+                    raddr, laddr = r['raddr'], r['laddr']
+                    lport, rport = int(r['lport']), int(r['rport'])
+                except (ValueError, KeyError, TypeError):
+                    n_bad += 1          # e.g. a line cut short by rotation
+                    continue
+                ts = r.get('time')
+                if args.since or args.until:
+                    t = parse_time(ts)
+                    if t is None or (args.since and t < args.since) or (args.until and t > args.until):
+                        continue
+                if ts:
+                    if t_first is None or ts < t_first:
+                        t_first = ts
+                    if t_last is None or ts > t_last:
+                        t_last = ts
+                n_events += 1
+
+                comm, cgroup = r.get('comm') or '', r.get('cgroup')
+                ck = (cgroup, comm)
+                ek = ent_cache.get(ck)
+                if ek is None:
+                    ek = ent_cache[ck] = classify(cgroup, comm, ents)
+                    if ents[ek].cgroup is None:
+                        ents[ek].cgroup = cgroup
+                e = ents[ek]
+                e.comms[comm] += 1
+                e.uids.add(r.get('uid'))
+                if len(e.pids) < 5000:
+                    e.pids.add(r.get('pid'))
+
+                if scope_of(laddr) != 'loop':
+                    laddr_owner.setdefault(laddr, set()).add(ek)
+
+                port = rport if d == 'out' else lport
+                key = (ek, d, proto, port, raddr)
+                st = agg.get(key)
+                if st is None:
+                    st = agg[key] = [0, 0, 0, 0, 0]
+                if ev in ('connect', 'accept', 'udp_send', 'udp_recv'):
+                    st[2] += 1
+                    if d == 'in':
+                        listeners.setdefault((proto, lport), collections.Counter())[ek] += 1
+                elif ev in ('close', 'udp_end'):
+                    st[0] += int(r.get('tx_bytes') or 0)
+                    st[1] += int(r.get('rx_bytes') or 0)
+                    st[3] += 1
+                elif ev == 'connect_fail':
+                    st[4] += 1
+                h = r.get('host')
+                if h:
+                    hosts[raddr] = h
+
+    # Container names: from a file, or from the runtimes on this machine.
+    names = {}
+    if args.names:
+        names.update(load_names(args.names))
+    elif not args.no_runtime:
+        runtimes = {e.runtime for e in ents.values() if e.kind == 'ct'}
+        if 'Docker' in runtimes:
+            names.update(query_runtime('docker'))
+        if 'Podman' in runtimes:
+            names.update(query_runtime('podman'))
+    name_containers(ents, names)
+
+    # An address only ever used by one container is that container's own.
+    caddr = {}
+    for addr, owners in laddr_owner.items():
+        if len(owners) == 1:
+            ek = next(iter(owners))
+            if ents[ek].kind == 'ct':
+                caddr[addr] = ek
+    own_netns = set(caddr.values())
+
+    def listener_for(proto, port):
+        cands = listeners.get((proto, port))
+        if not cands:
+            return None
+        shared = [(n, str(k), k) for k, n in cands.items() if k not in own_netns]
+        if shared:
+            return max(shared)[2]
+        return next(iter(cands)) if len(cands) == 1 else None
+
+    E1 = {}                         # (cls, src, dst, svc) -> Stats
+
+    def edge(key):
+        s = E1.get(key)
+        if s is None:
+            s = E1[key] = Stats()
+        return s
+
+    local_out, local_in, pend = {}, {}, {}
+    covered = set()                 # (target entity, proto, port) explained by a local client
+
+    for (ek, d, proto, port, raddr), raw in agg.items():
+        up, down, opened, closed, fails = raw
+        vals = (up, down, max(opened, closed), max(0, opened - closed), fails)
+        sc = scope_of(raddr)
+        remkey = (raddr, proto, port)
+        if sc != 'loop' and raddr not in laddr_owner:
+            if d == 'in':
+                edge(('in', ('in', sc, proto, port), ek, None)).add(vals, remkey)
+            else:
+                edge(('out', ek, ('out', sc, proto, port), None)).add(vals, remkey)
+            continue
+
+        # The other end is on this machine.
+        if d == 'out':
+            tgt = caddr.get(raddr)
+            if tgt is None:
+                tgt = ek if (sc == 'loop' and ek in own_netns) else listener_for(proto, port)
+            if tgt is None:
+                edge(('local', ek, ('out', 'host', proto, port), None)).add(vals, remkey)
+                continue
+            covered.add((tgt, proto, port))
+            if tgt == ek:
+                ents[ek].selfstats.add(vals)
+            else:
+                local_out.setdefault((ek, tgt, proto, port), Stats()).add(vals)
+        else:
+            src = caddr.get(raddr)
+            if src is None:
+                pend.setdefault((ek, proto, port), Stats()).add(vals, remkey)
+            elif src != ek:
+                local_in.setdefault((src, ek, proto, port), Stats()).add(vals, swap=True)
+
+    # Both ends of a local connection are logged; prefer the client's record.
+    for k, st in local_in.items():
+        if k not in local_out:
+            local_out[k] = st
+    for (src, dst, proto, port), st in local_out.items():
+        covered.add((dst, proto, port))
+        edge(('local', src, dst, (proto, port))).merge(st)
+    for (ek, proto, port), st in pend.items():
+        if (ek, proto, port) not in covered:
+            edge(('local', ('in', 'host', proto, port), ek, None)).merge(st)
+
+    # Fold the long tail so the map stays readable.
+    def is_remote(k):
+        return k[0] in ('in', 'out')
+
+    weight = collections.defaultdict(lambda: [0, 0])
+    for (cls, s, t, svc), st in E1.items():
+        for n in (s, t):
+            weight[n][0] += st.weight[0]
+            weight[n][1] += st.weight[1]
+
+    # A port node is worth its own box if the port is a known service, sees
+    # repeated use, or carries a real share of the traffic. One-off high
+    # ports (peer-to-peer, NAT traversal, scans) are combined per network.
+    total_bytes = sum(st.up + st.down for st in E1.values()) or 1
+
+    def notable(n):
+        _, _, proto, port = n
+        b, c = weight[n]
+        return bool(service_name(proto, port)) or c >= 3 or b * 50 >= total_bytes
+
+    remap = {}
+    for side in ('in', 'out'):
+        nodes = sorted((n for n in weight if n[0] == side),
+                       key=lambda n: (notable(n), weight[n], str(n)), reverse=True)
+        tail = collections.defaultdict(list)
+        for i, n in enumerate(nodes):
+            if i >= args.max_groups or not notable(n):
+                tail[n[1]].append(n)
+        for sc, lst in tail.items():
+            if len(lst) > 1:
+                for n in lst:
+                    remap[n] = (side, sc, None, None)
+    folded_ports = collections.defaultdict(set)
+    for n, to in remap.items():
+        if is_remote(n):
+            folded_ports[to].add((n[2], n[3]))
+
+    enodes = sorted((n for n in weight if not is_remote(n)), key=lambda n: (weight[n], str(n)), reverse=True)
+    tail = collections.defaultdict(list)
+    for n in enodes[args.max_entities:]:
+        tail[ents[n].group].append(n)
+    for group, lst in tail.items():
+        if len(lst) > 1:
+            fk = ('fold', group)
+            what = {G_CT: 'containers', G_UNIT: 'services'}.get(group, 'processes')
+            fe = ents[fk] = Entity('fold', group, '%d other %s' % (len(lst), what))
+            for n in lst:
+                remap[n] = fk
+                fe.members.append(ents[n].label)
+                fe.comms.update(ents[n].comms)
+                fe.uids |= ents[n].uids
+                fe.pids |= ents[n].pids
+
+    E2 = {}
+    for (cls, s, t, svc), st in E1.items():
+        s2, t2 = remap.get(s, s), remap.get(t, t)
+        if s2 == t2:
+            continue
+        key = (cls, s2, t2, svc)
+        if key not in E2:
+            E2[key] = Stats()
+        E2[key].merge(st)
+
+    # ---- output model ----
+    used = set()
+    for (cls, s, t, svc) in E2:
+        used.add(s)
+        used.add(t)
+    w2 = collections.defaultdict(lambda: [0, 0])
+    for (cls, s, t, svc), st in E2.items():
+        for n in (s, t):
+            w2[n][0] += st.weight[0]
+            w2[n][1] += st.weight[1]
+
+    ids = {}
+    nodes_out = []
+
+    def top_list(rem, limit):
+        rows = sorted(rem.items(), key=lambda kv: (kv[1][0] + kv[1][1], kv[1][2] + kv[1][4], kv[0][0]), reverse=True)
+        return [[a, hosts.get(a, ''), port_label(pr, po), v[0], v[1], v[2], v[4], v[3]]
+                for (a, pr, po), v in rows[:limit]]
+
+    host_nodes = sorted((n for n in used if not is_remote(n)),
+                        key=lambda n: (-GROUP_ORDER.index(ents[n].group), w2[n], str(n)), reverse=True)
+    for n in host_nodes:
+        e = ents[n]
+        info = []
+        if e.kind == 'ct':
+            info.append(['Kind', '%s container' % e.runtime])
+            if e.image:
+                info.append(['Image', e.image])
+            info.append(['Container ID', e.cid[:12]])
+        elif e.kind == 'unit':
+            info.append(['Kind', 'systemd unit'])
+        elif e.kind == 'fold':
+            info.append(['Kind', 'Smaller %s, combined' % e.group.lower()])
+            info.append(['Includes', ', '.join(sorted(e.members)[:40]) + (' …' if len(e.members) > 40 else '')])
+        else:
+            info.append(['Kind', 'Process'])
+        comms = [c for c, _ in e.comms.most_common(8) if c]
+        if comms and not (e.kind == 'proc' and comms == [e.label]):
+            info.append(['Processes', ', '.join(comms) + (' …' if len(e.comms) > 8 else '')])
+        uids = sorted(u for u in e.uids if isinstance(u, int))
+        if uids:
+            info.append(['User IDs', ', '.join(map(str, uids[:8])) + (' …' if len(uids) > 8 else '')])
+        info.append(['Process IDs seen', str(len(e.pids)) + ('+' if len(e.pids) >= 5000 else '')])
+        if e.cgroup and e.kind != 'fold':
+            info.append(['cgroup', e.cgroup])
+        ss = e.selfstats
+        if ss.conns or ss.fails:
+            info.append(['To itself', '%d connections over loopback (not drawn)' % (ss.conns + ss.fails)])
+        nid = ids[n] = 'n%d' % len(ids)
+        q = ' '.join([e.label, e.image or '', e.cid or '', ' '.join(e.comms)] + e.members).lower()
+        nodes_out.append({'id': nid, 'col': 'host', 'group': e.group, 'label': e.label,
+                          'sub': '', 'info': info, 'q': q})
+
+    rem_all = collections.defaultdict(dict)       # remote node -> merged per-remote stats
+    for (cls, s, t, svc), st in E2.items():
+        for n in (s, t):
+            if is_remote(n):
+                dst = rem_all[n]
+                for k, v in st.rem.items():
+                    r = dst.get(k)
+                    if r is None:
+                        dst[k] = list(v)
+                    else:
+                        for i in range(5):
+                            r[i] += v[i]
+
+    rem_nodes = sorted((n for n in used if is_remote(n)),
+                       key=lambda n: (-SCOPE_ORDER.index(n[1]), w2[n], str(n)), reverse=True)
+    for n in rem_nodes:
+        side, sc, proto, port = n
+        rem = rem_all[n]
+        addrs = {a for (a, _, _) in rem}
+        info = [['Network', SCOPE_LABEL[sc]]]
+        if port is None:
+            ports = sorted(folded_ports[n], key=lambda p: (p[0], p[1]))
+            label = '%d other ports' % len(ports)
+            sub = ''
+            shown = ', '.join(port_label(*p) for p in ports[:60])
+            info.append(['Ports', shown + (' …' if len(ports) > 60 else '')])
+            folded = True
+        else:
+            name = service_name(proto, port)
+            label = name or port_label(proto, port)
+            sub = port_label(proto, port) if name else ''
+            info.append(['Port', port_label(proto, port) + (' (%s)' % name if name else '')])
+            folded = False
+        if sc == 'host':
+            info.append(['Note', 'The other end is on this machine, but the log does not show which process.'])
+        nid = ids[n] = 'n%d' % len(ids)
+        top = top_list(rem, 50)
+        q = ' '.join([label, sub] + [r[0] + ' ' + r[1] for r in top]).lower()
+        nodes_out.append({'id': nid, 'col': side, 'group': SCOPE_LABEL[sc], 'label': label,
+                          'sub': sub, 'n': len(addrs), 'folded': folded, 'info': info,
+                          'top': top, 'q': q})
+
+    edges_out = []
+    ext_addrs = set()
+    tot = {'up': 0, 'down': 0, 'conns': 0, 'fails': 0, 'open': 0, 'lconns': 0}
+    for (cls, s, t, svc), st in sorted(E2.items(), key=lambda kv: kv[1].weight, reverse=True):
+        e = {'s': ids[s], 't': ids[t], 'cls': cls, 'up': st.up, 'down': st.down,
+             'conns': st.conns, 'fails': st.fails, 'open': st.open}
+        if svc:
+            name = service_name(*svc)
+            e['svc'] = (name + ' · ' if name else '') + port_label(*svc)
+        if st.rem:
+            e['n'] = len({a for (a, _, _) in st.rem})
+            e['top'] = top_list(st.rem, 15)
+        if cls == 'local':
+            tot['lconns'] += st.conns
+        else:
+            tot['up'] += st.up
+            tot['down'] += st.down
+            tot['conns'] += st.conns
+            ext_addrs.update(a for (a, _, _) in st.rem)
+        tot['fails'] += st.fails
+        tot['open'] += st.open
+        edges_out.append(e)
+    tot['addrs'] = len(ext_addrs)
+
+    def nice(ts):
+        t = parse_time(ts)
+        return t.strftime('%Y-%m-%d %H:%M') if t else (ts or '')
+
+    return {
+        'meta': {
+            'host': args.name or 'This host',
+            'first': nice(t_first), 'last': nice(t_last),
+            'events': n_events, 'bad': n_bad,
+            'generated': datetime.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z'),
+        },
+        'totals': tot,
+        'nodes': nodes_out,
+        'edges': edges_out,
+    }
+
+
+PAGE = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic map</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666;
+  --hair: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,.10); --wash: rgba(11,11,11,.04);
+  --out: #257de0; --in: #f47230; --local: #00b894; --crit: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+    --hair: #303030; --axis: #474747; --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.06);
+    --out: #338ced; --in: #e76624; --local: #00a888; --crit: #eb6263;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+  --hair: #303030; --axis: #474747; --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.06);
+  --out: #338ced; --in: #e76624; --local: #00a888; --crit: #eb6263;
+}
+* { box-sizing: border-box; }
+html { background: var(--page); }
+body {
+  margin: 0; padding: 24px 28px 48px; color: var(--ink); background: var(--page);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -.01em; }
+.lede { color: var(--ink2); margin: 2px 0 20px; }
+.tiles { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; min-width: 150px; }
+.tile b { display: block; font-size: 24px; font-weight: 650; line-height: 1.2; }
+.tile span { color: var(--ink2); font-size: 12.5px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin-bottom: 14px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg label { padding: 5px 12px; cursor: pointer; color: var(--ink2); }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label:has(input:checked) { background: var(--wash); color: var(--ink); font-weight: 600; }
+.seg label:has(input:focus-visible) { outline: 2px solid var(--out); outline-offset: -2px; }
+.keys { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.key { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
+.key i { width: 22px; height: 4px; border-radius: 2px; display: inline-block; }
+.key.fail i { height: 0; border-top: 2px dashed var(--ink2); border-radius: 0; }
+.key input { margin: 0; accent-color: var(--ink2); }
+.scale { display: inline-flex; align-items: center; gap: 8px; color: var(--ink2); font-size: 12.5px; }
+.scale i { display: inline-block; width: 26px; background: var(--axis); border-radius: 2px; }
+.scale em { font-style: normal; margin-right: 6px; }
+#q {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 10px; width: 230px;
+}
+#q:focus-visible { outline: 2px solid var(--out); outline-offset: 1px; }
+.main { display: flex; gap: 20px; align-items: flex-start; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+.mapwrap { flex: 1 1 auto; min-width: 0; padding: 18px; overflow-x: auto; }
+#map { position: relative; min-width: 820px; }
+#map svg { position: absolute; left: 0; top: 0; overflow: visible; z-index: 1; }
+.colhead { position: absolute; top: 0; font-size: 12.5px; font-weight: 600; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hostbox { position: absolute; border: 1px solid var(--hair); background: var(--wash); border-radius: 14px; z-index: 0; }
+.gh { position: absolute; z-index: 2; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-top: 7px; }
+.node {
+  position: absolute; z-index: 2; margin: 0; text-align: left; font: inherit; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--axis); border-radius: 8px; padding: 4px 10px;
+  display: flex; flex-direction: column; justify-content: center; cursor: pointer; overflow: hidden;
+  transition: opacity .12s;
+}
+.node:hover, .node:focus-visible, .node.sel { border-color: var(--ink); outline: 1px solid var(--ink); }
+.node .r1 { display: flex; gap: 8px; align-items: baseline; }
+.node .nl { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node .nv { flex: 0 0 auto; font-size: 12px; color: var(--ink2); }
+.node .ns { font-size: 11.5px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.edge .vis { fill: none; opacity: .5; transition: opacity .12s; }
+.edge .hit { fill: none; stroke: transparent; pointer-events: stroke; cursor: pointer; outline: none; }
+.edge .arrow { opacity: .8; }
+.edge.out .vis { stroke: var(--out); } .edge.out .arrow { fill: var(--out); }
+.edge.in .vis { stroke: var(--in); } .edge.in .arrow { fill: var(--in); }
+.edge.local .vis { stroke: var(--local); } .edge.local .arrow { fill: var(--local); }
+.edge.failonly .vis { stroke-dasharray: 5 4; }
+.edge:hover .vis, .edge.hl .vis, .edge:focus-within .vis { opacity: .95; }
+#map.focus .edge:not(.hl) .vis, #map.focus .edge:not(.hl) .arrow { opacity: .07; }
+#map.focus .node:not(.hl) { opacity: .32; }
+#map.focus .gh { opacity: .5; }
+.tip {
+  position: fixed; z-index: 10; pointer-events: none; background: var(--surface); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; font-size: 12.5px;
+  box-shadow: 0 4px 18px rgba(0,0,0,.18); max-width: 340px; display: none;
+}
+.tip .tt { color: var(--ink2); margin-bottom: 4px; display: flex; align-items: center; gap: 7px; }
+.tip .tt i { flex: 0 0 14px; height: 3px; border-radius: 2px; }
+.row b { font-weight: 650; margin-right: 6px; }
+.row span { color: var(--ink2); }
+aside { flex: 0 0 370px; padding: 18px; position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow: auto; }
+aside h2 { font-size: 16px; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+aside .dsub { color: var(--ink2); margin: 2px 0 12px; overflow-wrap: anywhere; }
+aside .hint { color: var(--ink2); }
+aside h3 { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink2); margin: 18px 0 6px; font-weight: 600; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 12.5px; }
+.kv dt { color: var(--ink2); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+.mini { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 4px; }
+.mini div b { display: block; font-size: 17px; font-weight: 650; }
+.mini div span { font-size: 12px; color: var(--ink2); }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+th { text-align: left; font-weight: 600; color: var(--ink2); padding: 4px 8px 4px 0; border-bottom: 1px solid var(--axis); white-space: nowrap; }
+td { padding: 4px 8px 4px 0; border-bottom: 1px solid var(--hair); vertical-align: top; overflow-wrap: anywhere; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; padding-right: 0; padding-left: 8px; }
+td .h { display: block; color: var(--ink2); font-size: 11.5px; }
+td .dot { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+tr.click { cursor: pointer; } tr.click:hover td { background: var(--wash); }
+.more { color: var(--ink2); font-size: 12px; margin-top: 6px; }
+.bad { color: var(--crit); font-weight: 600; }
+details { margin-top: 20px; padding: 14px 18px; }
+summary { cursor: pointer; font-weight: 600; }
+details table { margin-top: 12px; }
+.foot { color: var(--ink2); font-size: 12px; margin-top: 16px; }
+@media (max-width: 1180px) { .main { flex-direction: column; } aside { flex: none; width: 100%; position: static; max-height: none; } .mapwrap { width: 100%; } }
+</style>
+</head>
+<body>
+<h1>Traffic map</h1>
+<p class="lede" id="lede"></p>
+<div class="tiles" id="tiles"></div>
+<div class="bar">
+  <div class="seg" role="radiogroup" aria-label="Line width shows">
+    <label><input type="radio" name="metric" value="bytes" checked>Bytes</label>
+    <label><input type="radio" name="metric" value="conns">Connections</label>
+  </div>
+  <div class="keys" id="keys"></div>
+  <input id="q" type="search" placeholder="Find a process, host or address" aria-label="Find a process, host or address">
+  <div class="scale" id="scale"></div>
+</div>
+<div class="main">
+  <div class="card mapwrap"><div id="map"></div></div>
+  <aside class="card" id="detail" aria-live="polite"></aside>
+</div>
+<details class="card" id="tablecard"><summary id="tablesum">Table view</summary><div id="tablebody"></div></details>
+<p class="foot" id="foot"></p>
+<div class="tip" id="tip"></div>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+(function () {
+'use strict';
+var D = JSON.parse(document.getElementById('data').textContent);
+var N = new Map(D.nodes.map(function (n) { return [n.id, n]; }));
+D.edges.forEach(function (e, i) { e.i = i; });
+var state = { metric: 'bytes', show: { out: true, 'in': true, local: true }, q: '', sel: null, hover: null };
+var MINW = 1.5, MAXW = 26, MINH = 44, GAP = 10, HEAD = 26, TOP = 30, PAD = 14, EGAP = 2;
+var CLS = { out: 'Outgoing', 'in': 'Incoming', local: 'Local (stays on this machine)' };
+var SVGNS = 'http://www.w3.org/2000/svg';
+var nodeEls = new Map(), edgeEls = new Map();
+var $ = function (id) { return document.getElementById(id); };
+
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function svg(tag, attrs) {
+  var e = document.createElementNS(SVGNS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+function bytes(n) {
+  if (n < 1000) return n + ' B';
+  var u = ['kB', 'MB', 'GB', 'TB', 'PB'], i = -1;
+  do { n /= 1000; i++; } while (n >= 999.5 && i < u.length - 1);
+  return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + ' ' + u[i];
+}
+function int(n) { return n.toLocaleString('en-US'); }
+function plural(n, one, many) { return int(n) + ' ' + (n === 1 ? one : (many || one + 's')); }
+function val(e) { return state.metric === 'bytes' ? e.up + e.down : e.conns + e.fails; }
+function fmt(v) { return state.metric === 'bytes' ? bytes(v) : int(v); }
+function edgeTitle(e) {
+  var s = N.get(e.s), t = N.get(e.t);
+  return nodeName(s) + ' → ' + nodeName(t) + (e.svc ? '  (' + e.svc + ')' : '');
+}
+function nodeName(n) {
+  if (n.col === 'host') return n.label;
+  return n.label + (n.sub ? ' ' + n.sub : '') + ', ' + n.group.toLowerCase();
+}
+
+/* ---------- header ---------- */
+(function () {
+  var m = D.meta, t = D.totals;
+  document.title = 'Traffic map: ' + m.host;
+  var range = m.first ? (m.first === m.last ? m.first : m.first + ' to ' + m.last) : 'no events';
+  $('lede').textContent = m.host + ' · ' + range + ' · ' + plural(m.events, 'log event');
+  var tiles = [
+    [bytes(t.up), 'sent to other machines'],
+    [bytes(t.down), 'received from other machines'],
+    [int(t.conns), 'connections and UDP flows with other machines'],
+    [int(t.addrs), 'remote addresses'],
+    [int(t.fails), 'failed connection attempts']
+  ];
+  tiles.forEach(function (x) {
+    var d = el('div', 'tile');
+    d.appendChild(el('b', null, x[0]));
+    d.appendChild(el('span', null, x[1]));
+    $('tiles').appendChild(d);
+  });
+  ['out', 'in', 'local'].forEach(function (c) {
+    if (!D.edges.some(function (e) { return e.cls === c; })) return;
+    var l = el('label', 'key');
+    var cb = el('input'); cb.type = 'checkbox'; cb.checked = true;
+    cb.addEventListener('change', function () { state.show[c] = cb.checked; state.sel = null; render(); showDetail(); });
+    var sw = el('i'); sw.style.background = 'var(--' + c + ')';
+    l.appendChild(cb); l.appendChild(sw); l.appendChild(el('span', null, CLS[c]));
+    $('keys').appendChild(l);
+  });
+  if (D.edges.some(function (e) { return !e.conns && e.fails; })) {
+    var f = el('span', 'key fail'); f.style.cursor = 'default';
+    f.appendChild(el('i')); f.appendChild(el('span', null, 'Only failed attempts'));
+    $('keys').appendChild(f);
+  }
+  var foot = 'Generated ' + m.generated + ' by conntrace-map. Connections are drawn from the side that opened them: peers that connect in are on the left, destinations this host connects out to are on the right. Byte counts are added when a connection closes, so connections still open at the end of the log count as 0 bytes.';
+  if (t.open) foot += ' ' + plural(t.open, 'connection was', 'connections were') + ' still open.';
+  if (m.bad) foot += ' ' + plural(m.bad, 'unreadable log line was', 'unreadable log lines were') + ' skipped.';
+  $('foot').textContent = foot;
+})();
+
+/* ---------- layout and drawing ---------- */
+function render() {
+  var root = $('map');
+  root.textContent = '';
+  nodeEls.clear(); edgeEls.clear();
+  var W = Math.max(820, root.clientWidth);
+  var nodeW = Math.round(Math.min(250, Math.max(170, W * 0.22)));
+  var edges = D.edges.filter(function (e) { return state.show[e.cls]; });
+  if (!edges.length) {
+    root.style.height = '80px';
+    root.appendChild(el('div', 'colhead', D.edges.length ? 'Nothing to show with these filters.' : 'The log has no connection events.'));
+    $('scale').textContent = '';
+    return;
+  }
+  var vmax = 1;
+  edges.forEach(function (e) { vmax = Math.max(vmax, val(e)); });
+  var width = function (v) { return v > 0 ? MINW + (MAXW - MINW) * Math.sqrt(v / vmax) : MINW; };
+
+  var isArc = function (e) { return N.get(e.s).col === 'host' && N.get(e.t).col === 'host'; };
+  var nIn = 0, nOut = 0, nArc = 0;
+  edges.forEach(function (e) {
+    if (isArc(e)) nArc++; else if (N.get(e.s).col === 'in') nIn++; else nOut++;
+  });
+  var arcSide = nIn <= nOut ? 'L' : 'R';
+  var gutter = nArc ? Math.min(90, 46 + nArc * 4) : 0;
+
+  /* which edges attach to which side of which node */
+  var att = new Map();
+  var port = function (id, side, e, other) {
+    if (!att.has(id)) att.set(id, { L: [], R: [] });
+    att.get(id)[side].push({ e: e, other: other });
+  };
+  edges.forEach(function (e) {
+    e._w = width(val(e));
+    if (isArc(e)) { port(e.s, arcSide, e, e.t); port(e.t, arcSide, e, e.s); }
+    else { port(e.s, 'R', e, e.t); port(e.t, 'L', e, e.s); }
+  });
+  var vis = D.nodes.filter(function (n) { return att.has(n.id); });
+  vis.forEach(function (n) {
+    var a = att.get(n.id), need = 0;
+    ['L', 'R'].forEach(function (s) {
+      var h = a[s].reduce(function (x, p) { return x + p.e._w + EGAP; }, -EGAP);
+      need = Math.max(need, h);
+    });
+    n._h = Math.max(MINH, Math.ceil(need) + 14);
+  });
+
+  var stack = function (nodes) {
+    var y = 0, g = null, heads = [];
+    nodes.forEach(function (n) {
+      if (n.group !== g) { if (g !== null) y += 6; heads.push({ t: n.group, y: y }); y += HEAD; g = n.group; }
+      n._y = y; y += n._h + GAP;
+    });
+    return { h: Math.max(0, y - GAP), heads: heads, nodes: nodes };
+  };
+  var cols = { host: stack(vis.filter(function (n) { return n.col === 'host'; })) };
+  /* order remote groups to sit near the things they talk to */
+  ['in', 'out'].forEach(function (c) {
+    var nodes = vis.filter(function (n) { return n.col === c; });
+    var groupOrder = [];
+    nodes.forEach(function (n) { if (groupOrder.indexOf(n.group) < 0) groupOrder.push(n.group); });
+    nodes.forEach(function (n) {
+      var a = att.get(n.id), sw = 0, sy = 0;
+      a.L.concat(a.R).forEach(function (p) {
+        var o = N.get(p.other), w = p.e._w;
+        sw += w; sy += w * (o._y + o._h / 2);
+      });
+      n._bc = sw ? sy / sw : 0;
+    });
+    nodes.sort(function (a, b) {
+      return (groupOrder.indexOf(a.group) - groupOrder.indexOf(b.group)) || (a._bc - b._bc);
+    });
+    cols[c] = stack(nodes);
+  });
+  var hostH = cols.host.h + 2 * PAD;
+  var H = Math.max(hostH, cols['in'].h, cols.out.h);
+  var xHost = Math.round((W - nodeW) / 2 + (arcSide === 'L' ? gutter / 2 : -gutter / 2));
+  var X = { 'in': 0, host: xHost, out: W - nodeW };
+  ['in', 'host', 'out'].forEach(function (c) {
+    var off = TOP + Math.round((H - cols[c].h) / 2);
+    cols[c].nodes.forEach(function (n) { n._y += off; n._x = X[c]; });
+    cols[c].heads.forEach(function (h) { h.y += off; });
+  });
+  root.style.height = (TOP + H + 4) + 'px';
+
+  /* host frame and headings */
+  if (cols.host.nodes.length) {
+    var box = el('div', 'hostbox');
+    var bl = xHost - PAD - (arcSide === 'L' ? gutter : 0);
+    var bt = TOP + Math.round((H - cols.host.h) / 2) - PAD;
+    box.style.left = bl + 'px'; box.style.top = bt + 'px';
+    box.style.width = (nodeW + 2 * PAD + gutter) + 'px'; box.style.height = hostH + 'px';
+    root.appendChild(box);
+  }
+  var heading = function (c, text) {
+    if (!cols[c].nodes.length) return;
+    var h = el('div', 'colhead', text);
+    h.style.left = X[c] + 'px'; h.style.width = nodeW + 'px';
+    root.appendChild(h);
+  };
+  heading('in', 'Connecting in from');
+  heading('host', D.meta.host);
+  heading('out', 'Connecting out to');
+  ['in', 'host', 'out'].forEach(function (c) {
+    cols[c].heads.forEach(function (h) {
+      var g = el('div', 'gh', h.t);
+      g.style.left = X[c] + 'px'; g.style.top = h.y + 'px'; g.style.width = nodeW + 'px';
+      root.appendChild(g);
+    });
+  });
+
+  /* where each edge meets each node */
+  vis.forEach(function (n) {
+    var a = att.get(n.id), cy = n._y + n._h / 2;
+    ['L', 'R'].forEach(function (s) {
+      var list = a[s];
+      list.sort(function (p, q) {
+        var op = N.get(p.other), oq = N.get(q.other);
+        return (op._y + op._h / 2) - (oq._y + oq._h / 2) || q.e._w - p.e._w;
+      });
+      var total = list.reduce(function (x, p) { return x + p.e._w + EGAP; }, -EGAP);
+      var y = cy - total / 2;
+      list.forEach(function (p) {
+        var py = y + p.e._w / 2;
+        if (p.e.s === n.id) p.e._y1 = py; else p.e._y2 = py;
+        y += p.e._w + EGAP;
+      });
+    });
+  });
+
+  var s = svg('svg', { width: W, height: TOP + H + 4, 'aria-hidden': 'false' });
+  root.appendChild(s);
+  edges.slice().sort(function (a, b) { return b._w - a._w; }).forEach(function (e) {
+    var a = N.get(e.s), b = N.get(e.t), d, arrow = null;
+    if (isArc(e)) {
+      var dir = arcSide === 'L' ? -1 : 1;
+      var x = arcSide === 'L' ? xHost : xHost + nodeW;
+      var bulge = Math.min(gutter - 12, 16 + Math.abs(e._y2 - e._y1) * 0.3) / 0.75;
+      var x2 = x + dir * 6;
+      d = 'M' + x + ' ' + e._y1 + ' C' + (x + dir * bulge) + ' ' + e._y1 + ',' + (x + dir * bulge) + ' ' + e._y2 + ',' + x2 + ' ' + e._y2;
+      var ah = Math.max(4, e._w / 2 + 2.5);
+      arrow = svg('polygon', { 'class': 'arrow', points: x + ',' + e._y2 + ' ' + (x + dir * 8) + ',' + (e._y2 - ah) + ' ' + (x + dir * 8) + ',' + (e._y2 + ah) });
+    } else {
+      var x1 = a._x + nodeW, xe = b._x, mx = (x1 + xe) / 2;
+      d = 'M' + x1 + ' ' + e._y1 + ' C' + mx + ' ' + e._y1 + ',' + mx + ' ' + e._y2 + ',' + xe + ' ' + e._y2;
+    }
+    var g = svg('g', { 'class': 'edge ' + e.cls + (!e.conns && e.fails ? ' failonly' : '') });
+    g.appendChild(svg('path', { 'class': 'vis', d: d, 'stroke-width': e._w.toFixed(2) }));
+    if (arrow) g.appendChild(arrow);
+    var hit = svg('path', { 'class': 'hit', d: d, 'stroke-width': Math.max(14, e._w + 8), tabindex: 0, role: 'button' });
+    hit.setAttribute('aria-label', edgeTitle(e) + ': ' + bytes(e.up) + ' sent, ' + bytes(e.down) + ' received, ' + plural(e.conns, 'connection'));
+    g.appendChild(hit);
+    hit.addEventListener('pointermove', function (ev) { state.hover = e.i; focus(); tipFor(e, ev.clientX, ev.clientY); });
+    hit.addEventListener('pointerleave', function () { state.hover = null; focus(); hideTip(); });
+    hit.addEventListener('focus', function () {
+      var r = hit.getBoundingClientRect();
+      state.hover = e.i; focus(); tipFor(e, r.left + r.width / 2, r.top + r.height / 2);
+    });
+    hit.addEventListener('blur', function () { state.hover = null; focus(); hideTip(); });
+    hit.addEventListener('click', function (ev) { ev.stopPropagation(); select(e.i); });
+    hit.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select(e.i); } });
+    s.appendChild(g);
+    edgeEls.set(e.i, g);
+  });
+
+  /* nodes */
+  vis.forEach(function (n) {
+    var up = 0, down = 0, cn = 0;
+    att.get(n.id).L.concat(att.get(n.id).R).forEach(function (p) {
+      var e = p.e, flip = (e.cls === 'local' && e.t === n.id && N.get(e.s).col === 'host');
+      up += flip ? e.down : e.up; down += flip ? e.up : e.down; cn += e.conns + e.fails;
+    });
+    n._up = up; n._down = down; n._conns = cn;
+    var b = el('button', 'node');
+    b.type = 'button';
+    b.style.left = n._x + 'px'; b.style.top = n._y + 'px'; b.style.width = nodeW + 'px'; b.style.height = n._h + 'px';
+    var r1 = el('span', 'r1');
+    r1.appendChild(el('span', 'nl', n.label));
+    r1.appendChild(el('span', 'nv', state.metric === 'bytes' ? bytes(up + down) : int(cn)));
+    b.appendChild(r1);
+    var sub;
+    if (n.col === 'host') sub = state.metric === 'bytes' ? '↑ ' + bytes(up) + '   ↓ ' + bytes(down) : plural(cn, 'connection');
+    else sub = [n.sub, n.n ? plural(n.n, 'address', 'addresses') : ''].filter(Boolean).join(' · ');
+    b.appendChild(el('span', 'ns', sub));
+    b.title = n.label;
+    b.addEventListener('pointerenter', function () { state.hover = n.id; focus(); });
+    b.addEventListener('pointerleave', function () { state.hover = null; focus(); });
+    b.addEventListener('focus', function () { state.hover = n.id; focus(); });
+    b.addEventListener('blur', function () { state.hover = null; focus(); });
+    b.addEventListener('click', function (ev) { ev.stopPropagation(); select(n.id); });
+    root.appendChild(b);
+    nodeEls.set(n.id, b);
+  });
+
+  /* width key */
+  var sc = $('scale');
+  sc.textContent = '';
+  sc.appendChild(el('span', null, 'Line width:'));
+  var steps = [vmax, vmax / 10, vmax / 100].filter(function (v, i) { return i === 0 || v >= 1; });
+  steps.forEach(function (v) {
+    var i = el('i'); i.style.height = Math.max(1.5, width(v)).toFixed(1) + 'px';
+    sc.appendChild(i); sc.appendChild(el('em', null, fmt(Math.round(v))));
+  });
+  focus();
+}
+
+function focus() {
+  var nodes = null, edgs = null, h = state.hover != null ? state.hover : state.sel;
+  if (h != null) {
+    nodes = new Set(); edgs = new Set();
+    if (typeof h === 'number') { edgs.add(h); nodes.add(D.edges[h].s); nodes.add(D.edges[h].t); }
+    else {
+      nodes.add(h);
+      D.edges.forEach(function (e) { if (e.s === h || e.t === h) { edgs.add(e.i); nodes.add(e.s); nodes.add(e.t); } });
+    }
+  } else if (state.q) {
+    nodes = new Set(); edgs = new Set();
+    D.nodes.forEach(function (n) { if (n.q.indexOf(state.q) >= 0) nodes.add(n.id); });
+    D.edges.forEach(function (e) { if (nodes.has(e.s) || nodes.has(e.t)) edgs.add(e.i); });
+  }
+  $('map').classList.toggle('focus', !!nodes);
+  nodeEls.forEach(function (b, id) {
+    b.classList.toggle('hl', !!nodes && nodes.has(id));
+    b.classList.toggle('sel', state.sel === id);
+  });
+  edgeEls.forEach(function (g, i) { g.classList.toggle('hl', !!edgs && edgs.has(i)); });
+}
+
+/* ---------- tooltip ---------- */
+function statRows(box, e) {
+  var row = function (v, label, bad) {
+    var r = el('div', 'row');
+    r.appendChild(el('b', bad ? 'bad' : null, v)); r.appendChild(el('span', null, label));
+    box.appendChild(r);
+  };
+  var local = e.cls === 'local';
+  row(bytes(e.up), local ? 'sent by the client side' : 'sent by this host');
+  row(bytes(e.down), local ? 'sent back by the server side' : 'received by this host');
+  row(int(e.conns), e.conns === 1 ? 'connection or UDP flow' : 'connections and UDP flows');
+  if (e.n) row(int(e.n), e.n === 1 ? 'remote address' : 'remote addresses');
+  if (e.fails) row('✕ ' + int(e.fails), 'failed to connect', true);
+  if (e.open) row(int(e.open), 'still open at the end of the log');
+}
+function tipFor(e, x, y) {
+  var tip = $('tip');
+  tip.textContent = '';
+  var t = el('div', 'tt'), k = el('i');
+  k.style.background = 'var(--' + e.cls + ')';
+  t.appendChild(k); t.appendChild(el('span', null, edgeTitle(e)));
+  tip.appendChild(t);
+  statRows(tip, e);
+  tip.style.display = 'block';
+  var r = tip.getBoundingClientRect();
+  var left = x + 16, top = y + 16;
+  if (left + r.width > window.innerWidth - 8) left = x - r.width - 12;
+  if (top + r.height > window.innerHeight - 8) top = y - r.height - 12;
+  tip.style.left = Math.max(8, left) + 'px'; tip.style.top = Math.max(8, top) + 'px';
+}
+function hideTip() { $('tip').style.display = 'none'; }
+
+/* ---------- details ---------- */
+function select(x) { state.sel = (state.sel === x ? null : x); focus(); showDetail(); }
+
+function addrTable(parent, top, total, showPort) {
+  if (!top || !top.length) return;
+  parent.appendChild(el('h3', null, 'Remote addresses'));
+  var t = el('table'), hr = el('tr');
+  ['Address', 'Sent', 'Received', 'Conns'].forEach(function (h, i) { hr.appendChild(el('th', i ? 'num' : null, h)); });
+  t.appendChild(hr);
+  top.forEach(function (r) {
+    var tr = el('tr'), td = el('td');
+    td.appendChild(document.createTextNode(r[1] || r[0]));
+    var extra = [r[1] ? r[0] : '', showPort ? r[2] : '', r[6] ? plural(r[6], 'failed attempt') : '', r[7] ? r[7] + ' still open' : ''].filter(Boolean).join(' · ');
+    if (extra) td.appendChild(el('span', 'h', extra));
+    tr.appendChild(td);
+    tr.appendChild(el('td', 'num', bytes(r[3]))); tr.appendChild(el('td', 'num', bytes(r[4]))); tr.appendChild(el('td', 'num', int(r[5])));
+    t.appendChild(tr);
+  });
+  parent.appendChild(t);
+  if (total > top.length) parent.appendChild(el('div', 'more', 'Largest ' + top.length + ' of ' + int(total) + ' addresses.'));
+}
+function kv(parent, rows) {
+  var dl = el('dl', 'kv');
+  rows.forEach(function (r) { dl.appendChild(el('dt', null, r[0])); dl.appendChild(el('dd', null, r[1])); });
+  parent.appendChild(dl);
+}
+function mini(parent, items) {
+  var m = el('div', 'mini');
+  items.forEach(function (x) {
+    var d = el('div'); d.appendChild(el('b', x[2] ? 'bad' : null, x[0])); d.appendChild(el('span', null, x[1])); m.appendChild(d);
+  });
+  parent.appendChild(m);
+}
+function showDetail() {
+  var a = $('detail');
+  a.textContent = '';
+  if (state.sel == null) {
+    a.appendChild(el('h2', null, 'Details'));
+    a.appendChild(el('p', 'hint', 'Select a box or a line on the map to see what is behind it: the remote addresses, hostnames, and how much each one moved.'));
+    return;
+  }
+  if (typeof state.sel === 'number') {
+    var e = D.edges[state.sel];
+    a.appendChild(el('h2', null, N.get(e.s).label + ' → ' + N.get(e.t).label));
+    a.appendChild(el('div', 'dsub', CLS[e.cls] + (e.svc ? ' · ' + e.svc : '')));
+    statRows(a, e);
+    addrTable(a, e.top, e.n, N.get(e.s).folded || N.get(e.t).folded);
+    return;
+  }
+  var n = N.get(state.sel);
+  a.appendChild(el('h2', null, n.label));
+  a.appendChild(el('div', 'dsub', n.col === 'host' ? n.group : n.group + (n.sub ? ' · ' + n.sub : '') + (n.col === 'in' ? ' · connecting in' : ' · connected to from this host')));
+  var mine = D.edges.filter(function (e) { return state.show[e.cls] && (e.s === n.id || e.t === n.id); });
+  var up = 0, down = 0, cn = 0, fl = 0;
+  mine.forEach(function (e) {
+    var flip = e.cls === 'local' && e.t === n.id && N.get(e.s).col === 'host';
+    up += flip ? e.down : e.up; down += flip ? e.up : e.down; cn += e.conns; fl += e.fails;
+  });
+  var items = [[bytes(up), n.col === 'host' ? 'sent' : 'sent by this host'], [bytes(down), n.col === 'host' ? 'received' : 'received by this host'], [int(cn), 'connections']];
+  if (fl) items.push(['✕ ' + int(fl), 'failed', true]);
+  mini(a, items);
+  kv(a, n.info);
+  a.appendChild(el('h3', null, n.col === 'host' ? 'Talks to' : 'Used by'));
+  var t = el('table'), hr = el('tr');
+  [n.col === 'host' ? 'Peer' : 'On this host', 'Sent', 'Received', 'Conns'].forEach(function (h, i) { hr.appendChild(el('th', i ? 'num' : null, h)); });
+  t.appendChild(hr);
+  mine.forEach(function (e) {
+    var other = N.get(e.s === n.id ? e.t : e.s), flip = e.cls === 'local' && e.t === n.id && N.get(e.s).col === 'host';
+    var tr = el('tr', 'click'), td = el('td'), dot = el('span', 'dot');
+    dot.style.background = 'var(--' + e.cls + ')';
+    td.appendChild(dot);
+    td.appendChild(document.createTextNode((n.col !== 'host' ? '' : e.t === n.id ? 'from ' : 'to ') + other.label));
+    var h = [other.col === 'host' ? (e.svc || '') : [other.sub, other.group].filter(Boolean).join(' · '), e.fails ? plural(e.fails, 'failed attempt') : ''].filter(Boolean).join(' · ');
+    if (h) td.appendChild(el('span', 'h', h));
+    tr.appendChild(td);
+    tr.appendChild(el('td', 'num', bytes(flip ? e.down : e.up))); tr.appendChild(el('td', 'num', bytes(flip ? e.up : e.down))); tr.appendChild(el('td', 'num', int(e.conns)));
+    tr.addEventListener('click', function () { state.sel = e.i; focus(); showDetail(); });
+    t.appendChild(tr);
+  });
+  a.appendChild(t);
+  if (n.col !== 'host') addrTable(a, n.top, n.n, n.folded);
+}
+
+/* ---------- table view ---------- */
+(function () {
+  $('tablesum').textContent = 'Table view (' + plural(D.edges.length, 'flow') + ')';
+  var t = el('table'), hr = el('tr');
+  ['From', 'To', 'Kind', 'Sent', 'Received', 'Connections', 'Failed', 'Remote addresses'].forEach(function (h, i) { hr.appendChild(el('th', i > 2 ? 'num' : null, h)); });
+  t.appendChild(hr);
+  D.edges.forEach(function (e) {
+    var tr = el('tr'), s = N.get(e.s), d = N.get(e.t);
+    tr.appendChild(el('td', null, nodeName(s)));
+    tr.appendChild(el('td', null, nodeName(d) + (e.svc ? ' (' + e.svc + ')' : '')));
+    tr.appendChild(el('td', null, CLS[e.cls].split(' ')[0]));
+    tr.appendChild(el('td', 'num', bytes(e.up))); tr.appendChild(el('td', 'num', bytes(e.down)));
+    tr.appendChild(el('td', 'num', int(e.conns))); tr.appendChild(el('td', 'num', int(e.fails)));
+    tr.appendChild(el('td', 'num', e.n ? int(e.n) : ''));
+    t.appendChild(tr);
+  });
+  $('tablebody').appendChild(t);
+})();
+
+/* ---------- wiring ---------- */
+document.querySelectorAll('input[name=metric]').forEach(function (r) {
+  r.addEventListener('change', function () { if (r.checked) { state.metric = r.value; render(); } });
+});
+$('q').addEventListener('input', function () { state.q = this.value.trim().toLowerCase(); focus(); });
+$('map').addEventListener('click', function () { if (state.sel != null) { state.sel = null; focus(); showDetail(); } });
+document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && state.sel != null) { state.sel = null; focus(); showDetail(); } });
+var rt = null, lastW = 0;
+window.addEventListener('resize', function () {
+  clearTimeout(rt);
+  rt = setTimeout(function () { var w = $('map').clientWidth; if (w !== lastW) { lastW = w; render(); } }, 120);
+});
+render();
+lastW = $('map').clientWidth;
+showDetail();
+})();
+</script>
+</body>
+</html>
+'''
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description='Draw an interactive traffic map (one HTML file) from a conntrace JSON log.',
+        epilog='Rotated logs are read too if you name them: conntrace-map /var/log/conntrace/conntrace.jsonl*')
+    ap.add_argument('logs', nargs='*', metavar='LOG',
+                    help='JSON log files, .gz accepted, - for stdin (default: %s)' % DEFAULT_LOG)
+    ap.add_argument('-o', '--output', default='conntrace-map.html', help='HTML file to write (default: %(default)s)')
+    ap.add_argument('--since', type=parse_when, metavar='WHEN', help='only events after this: 30m, 24h, 7d or 2026-11-27T18:00')
+    ap.add_argument('--until', type=parse_when, metavar='WHEN', help='only events before this')
+    ap.add_argument('--name', help='name of the logged machine, shown on the map')
+    ap.add_argument('--names', metavar='FILE',
+                    help="container names as 'ID NAME [IMAGE]' lines, for a log copied from another machine "
+                         "(make it there with: docker ps -a --no-trunc --format '{{.ID}} {{.Names}} {{.Image}}')")
+    ap.add_argument('--no-runtime', action='store_true', help='do not ask docker/podman for container names')
+    ap.add_argument('--max-groups', type=int, default=14, metavar='N',
+                    help='port groups kept per side before the rest are combined (default: %(default)s)')
+    ap.add_argument('--max-entities', type=int, default=28, metavar='N',
+                    help='containers/services/processes kept before the rest are combined (default: %(default)s)')
+    args = ap.parse_args()
+    if not args.logs:
+        args.logs = [DEFAULT_LOG]
+    args.max_groups = max(1, args.max_groups)
+    args.max_entities = max(1, args.max_entities)
+
+    data = build(args)
+    blob = json.dumps(data, separators=(',', ':'), ensure_ascii=False).replace('<', '\\u003c')
+    page = PAGE.replace('/*DATA*/', blob, 1)
+    try:
+        with open(args.output, 'w', encoding='utf-8') as f:
+            f.write(page)
+    except OSError as e:
+        sys.exit('conntrace-map: %s: %s' % (args.output, e.strerror or e))
+    m = data['meta']
+    print('%s: %d events, %d boxes, %d flows%s' % (
+        args.output, m['events'], len(data['nodes']), len(data['edges']),
+        ', %d unreadable line(s) skipped' % m['bad'] if m['bad'] else ''), file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

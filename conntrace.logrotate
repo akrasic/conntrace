@@ -1,0 +1,13 @@
+/var/log/conntrace/*.jsonl {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    # conntrace may still write to the old file until it handles SIGHUP
+    delaycompress
+    sharedscripts
+    postrotate
+        /usr/bin/systemctl try-reload-or-restart conntrace.service >/dev/null 2>&1 || true
+    endscript
+}
