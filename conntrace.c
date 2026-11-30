@@ -27,7 +27,9 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include "conntrace.h"
+#include "container.h"
 #include "dns.h"
+#include "tls.h"
 #include "conntrace.skel.h"
 
 #define NSEC_PER_SEC 1000000000ULL
@@ -41,9 +43,13 @@ static struct {
 	bool json;
 	bool no_udp;
 	bool no_dns;
+	bool no_sni;
+	bool no_blocked;
+	bool no_containers;
 	bool no_loopback;
 	bool verbose;
 	int pid;
+	int interval;			/* seconds between progress records, 0 = none */
 	const char *output;
 	struct u32_list ports, xports;	/* only / exclude these ports */
 	struct u32_list uids, xuids;	/* only / exclude these users */
@@ -81,16 +87,24 @@ static void usage(const char *prog)
 		"Usage: %s [options]\n"
 		"\n"
 		"Log TCP connections (connect, accept, close) and UDP flows system-wide.\n"
+		"Also logs listening ports, and inbound attempts that reached no process.\n"
 		"Needs root (or CAP_BPF + CAP_PERFMON, plus CAP_NET_RAW for hostnames).\n"
 		"\n"
 		"Output:\n"
 		"  -j, --json               one JSON object per line instead of a table\n"
 		"  -o, --output FILE        append to FILE instead of writing to stdout\n"
+		"  -i, --interval SECS      report the totals of connections that stay open\n"
+		"                           every SECS seconds (default 300, 0 = only at close)\n"
 		"\n"
 		"What to trace:\n"
 		"  -p, --pid PID            only connections owned by this process\n"
 		"  -U, --no-udp             TCP only\n"
-		"  -N, --no-dns             do not watch DNS responses to add hostnames\n"
+		"  -B, --no-blocked         no records for attempts on closed ports or\n"
+		"                           dropped by the firewall\n"
+		"  -N, --no-names           no hostnames: do not watch DNS responses or TLS\n"
+		"      --no-sni             no hostnames from TLS handshakes (DNS only);\n"
+		"                           TLS needs a copy of every packet this host sends\n"
+		"  -C, --no-containers      do not ask Docker/Podman for container names\n"
 		"\n"
 		"Filters (LIST is comma-separated numbers; options can be repeated):\n"
 		"  -L, --exclude-loopback   skip traffic to 127.0.0.0/8 and ::1\n"
@@ -166,7 +180,10 @@ static bool is_loopback(__u16 family, const __u8 *addr)
 /* True if the user's filters say this event should not be logged. */
 static bool filtered(const struct event *e)
 {
-	if (opts.no_loopback && is_loopback(e->family, e->raddr))
+	bool listen = e->type == EV_LISTEN || e->type == EV_LISTEN_STOP;
+
+	/* a listener has no remote end; bound to loopback it is not reachable */
+	if (opts.no_loopback && is_loopback(e->family, listen ? e->laddr : e->raddr))
 		return true;
 	if (opts.ports.n && !list_has(&opts.ports, e->lport) && !list_has(&opts.ports, e->rport))
 		return true;
@@ -185,7 +202,7 @@ static bool filtered(const struct event *e)
  * The id reported by the BPF side is the inode number of the cgroup's
  * directory in cgroupfs, so one walk of the tree yields every mapping. The
  * walk is repeated when an unknown id shows up (a new container or unit),
- * rate-limited so a stream of unresolvable ids cannot keep us busy.
+ * rate-limited so that scanning cannot take over.
  */
 struct cg_entry {
 	__u64 id;
@@ -197,6 +214,8 @@ static struct {
 	struct cg_entry *v;
 	size_t n, cap;
 	__u64 next_scan_ns;
+	__u64 gone[64];		/* ids a fresh scan did not find: deleted cgroups */
+	unsigned int ngone;
 } cgs;
 
 static void cg_init(void)
@@ -289,9 +308,9 @@ static void cg_scan(void)
 		qsort(cgs.v, cgs.n, sizeof(*cgs.v), cg_cmp);
 	}
 
-	/* Spend at most ~10% of our time scanning, and never more than 10x/s. */
+	/* Spend at most ~10% of our time scanning. */
 	took = now_ns() - start;
-	cgs.next_scan_ns = now_ns() + (took * 10 > 100000000ULL ? took * 10 : 100000000ULL);
+	cgs.next_scan_ns = now_ns() + (took * 10 > 2000000ULL ? took * 10 : 2000000ULL);
 }
 
 static const struct cg_entry *cg_find(__u64 id)
@@ -309,11 +328,74 @@ static const char *cg_path(__u64 id)
 	if (!cgs.root || !id)
 		return NULL;
 	hit = cg_find(id);
-	if (!hit && now_ns() >= cgs.next_scan_ns) {
-		cg_scan();
-		hit = cg_find(id);
-	}
+	if (hit)
+		return hit->path;
+
+	/* A cgroup that is gone stays gone (ids are not reused): do not rescan
+	 * for every event of a process that outlived its cgroup's directory. */
+	for (size_t i = 0; i < sizeof(cgs.gone) / sizeof(cgs.gone[0]); i++)
+		if (cgs.gone[i] == id)
+			return NULL;
+	if (now_ns() < cgs.next_scan_ns)
+		return NULL;
+	cg_scan();
+	hit = cg_find(id);
+	if (!hit)
+		cgs.gone[cgs.ngone++ % (sizeof(cgs.gone) / sizeof(cgs.gone[0]))] = id;
 	return hit ? hit->path : NULL;
+}
+
+/*
+ * pid -> executable and parent, from the EV_PROC records the BPF side sends
+ * ahead of a process's first event. Direct-mapped by pid; an event only uses
+ * an entry whose start time matches, so a reused pid never borrows the
+ * details of the process that had it before.
+ */
+#define PROC_SLOTS 4096
+
+struct proc_info {
+	__u32 pid, ppid;
+	__u64 start_ns;
+	char pcomm[COMM_LEN + 1];
+	char exe[EXE_DEPTH * EXE_COMP + 8];	/* "" = unknown (e.g. a kernel thread) */
+};
+
+static struct proc_info proc_tab[PROC_SLOTS];
+
+static void proc_learn(const struct ct_proc_event *p)
+{
+	struct proc_info *pi = &proc_tab[p->pid % PROC_SLOTS];
+	size_t o = 0;
+
+	pi->pid = p->pid;
+	pi->ppid = p->ppid;
+	pi->start_ns = p->start_ns;
+	memcpy(pi->pcomm, p->pcomm, COMM_LEN);
+	pi->pcomm[COMM_LEN] = '\0';
+
+	/* slots "curl", "bin", "usr" -> "/usr/bin/curl" */
+	for (int i = EXE_DEPTH - 1; i >= 0; i--) {
+		const char *c = p->exe + i * EXE_COMP;
+		size_t cl = strnlen(c, EXE_COMP - 1);
+
+		if (!cl)
+			continue;
+		if (!o && p->exe_truncated)
+			o = snprintf(pi->exe, sizeof(pi->exe), "...");
+		pi->exe[o++] = '/';
+		memcpy(pi->exe + o, c, cl);
+		o += cl;
+	}
+	pi->exe[o] = '\0';
+}
+
+static const struct proc_info *proc_find(const struct event *e)
+{
+	const struct proc_info *pi = &proc_tab[e->pid % PROC_SLOTS];
+
+	if (!e->proc_start || pi->pid != e->pid || pi->start_ns != e->proc_start)
+		return NULL;
+	return pi;
 }
 
 static const char *type_name(__u8 type)
@@ -326,6 +408,10 @@ static const char *type_name(__u8 type)
 	case EV_UDP_SEND:	return "udp_send";
 	case EV_UDP_RECV:	return "udp_recv";
 	case EV_UDP_END:	return "udp_end";
+	case EV_UPDATE:		return "update";
+	case EV_EXISTING:	return "existing";
+	case EV_LISTEN:		return "listen";
+	case EV_LISTEN_STOP:	return "listen_stop";
 	default:		return "unknown";
 	}
 }
@@ -373,33 +459,60 @@ static void json_string(FILE *f, const char *s, size_t max)
 	fputc('"', f);
 }
 
+static bool has_totals(const struct event *e)
+{
+	return e->type == EV_CLOSE || e->type == EV_UDP_END || e->type == EV_UPDATE;
+}
+
+static bool is_listen(const struct event *e)
+{
+	return e->type == EV_LISTEN || e->type == EV_LISTEN_STOP;
+}
+
 static void print_json(const struct event *e, const char *ts,
 		       const char *laddr, const char *raddr, const char *cgroup,
-		       const char *host)
+		       const char *container, const char *host,
+		       const struct proc_info *pi)
 {
-	fprintf(out, "{\"time\":\"%s\",\"event\":\"%s\",\"proto\":\"%s\",\"dir\":\"%s\","
-		"\"pid\":%u,\"uid\":%u,\"comm\":",
-		ts, type_name(e->type), e->proto == IPPROTO_TCP ? "tcp" : "udp",
-		e->dir == DIR_OUT ? "out" : "in", e->pid, e->uid);
+	fprintf(out, "{\"time\":\"%s\",\"event\":\"%s\",\"proto\":\"%s\"",
+		ts, type_name(e->type), e->proto == IPPROTO_TCP ? "tcp" : "udp");
+	if (!is_listen(e))
+		fprintf(out, ",\"dir\":\"%s\"", e->dir == DIR_OUT ? "out" : "in");
+	fprintf(out, ",\"pid\":%u,\"uid\":%u,\"comm\":", e->pid, e->uid);
 	json_string(out, e->comm, sizeof(e->comm));
+	if (pi) {
+		if (pi->exe[0]) {
+			fputs(",\"exe\":", out);
+			json_string(out, pi->exe, sizeof(pi->exe));
+		}
+		fprintf(out, ",\"ppid\":%u,\"pcomm\":", pi->ppid);
+		json_string(out, pi->pcomm, sizeof(pi->pcomm));
+	}
 	fprintf(out, ",\"cgroup_id\":%llu", (unsigned long long)e->cgroup_id);
 	if (cgroup) {
 		fputs(",\"cgroup\":", out);
 		json_string(out, cgroup, PATH_MAX);
 	}
-	fprintf(out, ",\"laddr\":\"%s\",\"lport\":%u,\"raddr\":\"%s\",\"rport\":%u",
-		laddr, e->lport, raddr, e->rport);
+	if (container) {
+		fputs(",\"container\":", out);
+		json_string(out, container, 256);
+	}
+	fprintf(out, ",\"laddr\":\"%s\",\"lport\":%u", laddr, e->lport);
+	if (!is_listen(e))
+		fprintf(out, ",\"raddr\":\"%s\",\"rport\":%u", raddr, e->rport);
 	if (host) {
 		fputs(",\"host\":", out);
 		json_string(out, host, 256);
 	}
-	if (e->type == EV_CLOSE || e->type == EV_UDP_END)
+	if (has_totals(e))
 		fprintf(out, ",\"tx_bytes\":%llu,\"rx_bytes\":%llu",
 			(unsigned long long)e->bytes_tx, (unsigned long long)e->bytes_rx);
-	if (e->type == EV_UDP_END)
+	if (has_totals(e) && e->proto == IPPROTO_UDP)
 		fprintf(out, ",\"tx_packets\":%llu,\"rx_packets\":%llu",
 			(unsigned long long)e->pkts_tx, (unsigned long long)e->pkts_rx);
-	if (e->type == EV_CLOSE || e->type == EV_CONNECT_FAIL || e->type == EV_UDP_END)
+	if (has_totals(e) && e->proto == IPPROTO_TCP)
+		fprintf(out, ",\"retransmits\":%u,\"rtt_ms\":%.3f", e->retrans, e->rtt_us / 1e3);
+	if (has_totals(e) || e->type == EV_CONNECT_FAIL)
 		fprintf(out, ",\"duration_ms\":%.3f", e->duration_ns / 1e6);
 	if (e->type == EV_CONNECT_FAIL) {
 		fprintf(out, ",\"errno\":%d,\"error\":", e->err);
@@ -414,40 +527,63 @@ static void print_header(void)
 		"TIME", "EVENT", "PROTO", "PID", "UID", "COMM", "LOCAL", "REMOTE", "DETAILS");
 }
 
+/* Printable ASCII only: these strings are chosen by processes or peers. */
+static void fput_clean(const char *s)
+{
+	for (; *s; s++)
+		fputc((*s > 0x20 && *s < 0x7f) ? *s : '?', out);
+}
+
 static void print_text(const struct event *e, const char *ts,
 		       const char *laddr, bool l6, const char *raddr, bool r6,
-		       const char *cgroup, const char *host)
+		       const char *cgroup, const char *container, const char *host,
+		       const struct proc_info *pi)
 {
-	char local[64], remote[64], comm[COMM_LEN + 1] = {};
+	char local[64], remote[64] = "", comm[COMM_LEN + 1] = {};
 
 	/* comm is process-controlled: keep control bytes out of the terminal/log */
 	for (size_t i = 0; i < COMM_LEN && e->comm[i]; i++)
 		comm[i] = (e->comm[i] >= 0x20 && e->comm[i] < 0x7f) ? e->comm[i] : '?';
 
 	snprintf(local, sizeof(local), l6 ? "[%s]:%u" : "%s:%u", laddr, e->lport);
-	snprintf(remote, sizeof(remote), r6 ? "[%s]:%u" : "%s:%u", raddr, e->rport);
+	if (!is_listen(e))
+		snprintf(remote, sizeof(remote), r6 ? "[%s]:%u" : "%s:%u", raddr, e->rport);
 
 	fprintf(out, "%-28s %-12s %-5s %-7u %-6u %-16s %-28s %s %-28s",
 		ts, type_name(e->type), e->proto == IPPROTO_TCP ? "tcp" : "udp",
-		e->pid, e->uid, comm, local, e->dir == DIR_OUT ? "->" : "<-", remote);
-	if (e->type == EV_CLOSE)
-		fprintf(out, " tx=%llu rx=%llu dur=%.3fs",
-			(unsigned long long)e->bytes_tx, (unsigned long long)e->bytes_rx,
-			e->duration_ns / 1e9);
-	else if (e->type == EV_UDP_END)
-		fprintf(out, " tx=%llu rx=%llu pkts=%llu/%llu dur=%.3fs",
-			(unsigned long long)e->bytes_tx, (unsigned long long)e->bytes_rx,
-			(unsigned long long)e->pkts_tx, (unsigned long long)e->pkts_rx,
-			e->duration_ns / 1e9);
-	else if (e->type == EV_CONNECT_FAIL)
+		e->pid, e->uid, comm, local,
+		is_listen(e) ? "  " : e->dir == DIR_OUT ? "->" : "<-", remote);
+	if (has_totals(e)) {
+		fprintf(out, " tx=%llu rx=%llu",
+			(unsigned long long)e->bytes_tx, (unsigned long long)e->bytes_rx);
+		if (e->proto == IPPROTO_UDP)
+			fprintf(out, " pkts=%llu/%llu",
+				(unsigned long long)e->pkts_tx, (unsigned long long)e->pkts_rx);
+		else
+			fprintf(out, " retrans=%u rtt=%.1fms", e->retrans, e->rtt_us / 1e3);
+		fprintf(out, " dur=%.3fs", e->duration_ns / 1e9);
+	} else if (e->type == EV_CONNECT_FAIL) {
 		fprintf(out, " %s after %.3fs",
 			e->err ? strerror(e->err) : "aborted", e->duration_ns / 1e9);
+	}
 	if (host)
-		fprintf(out, " host=%s", host);	/* already printable ASCII, see dns.c */
+		fprintf(out, " host=%s", host);	/* already checked, see dns.c and tls.c */
+	/* who it is: once, when the connection or listener first shows up */
+	if (pi && !has_totals(e) && e->type != EV_LISTEN_STOP) {
+		if (pi->exe[0]) {
+			fputs(" exe=", out);
+			fput_clean(pi->exe);
+		}
+		fprintf(out, " parent=%u/", pi->ppid);
+		fput_clean(pi->pcomm);
+	}
+	if (container) {
+		fputs(" container=", out);
+		fput_clean(container);
+	}
 	if (cgroup) {
 		fputs(" cgroup=", out);
-		for (const char *c = cgroup; *c; c++)
-			fputc((*c > 0x20 && *c < 0x7f) ? *c : '?', out);
+		fput_clean(cgroup);
 	}
 	fputc('\n', out);
 }
@@ -456,7 +592,8 @@ static void print_text(const struct event *e, const char *ts,
 static void emit(const struct event *e)
 {
 	char ts[64], laddr[INET6_ADDRSTRLEN], raddr[INET6_ADDRSTRLEN];
-	const char *cgroup, *host;
+	const char *cgroup, *container, *host = NULL;
+	const struct proc_info *pi;
 	bool l6, r6;
 
 	if (filtered(e))
@@ -466,101 +603,140 @@ static void emit(const struct event *e)
 	l6 = format_addr(e->family, e->laddr, laddr, sizeof(laddr));
 	r6 = format_addr(e->family, e->raddr, raddr, sizeof(raddr));
 	cgroup = cg_path(e->cgroup_id);
-	host = opts.no_dns ? NULL : dns_lookup(e->family, e->raddr);
+	container = opts.no_containers ? NULL : container_name(cgroup);
+	pi = proc_find(e);
+	if (!opts.no_dns && !is_listen(e)) {
+		/* what this very connection asked for beats what the address
+		 * was last known as */
+		if (e->proto == IPPROTO_TCP && e->dir == DIR_OUT)
+			host = tls_lookup(e->family, e->raddr, e->lport, e->rport);
+		if (!host)
+			host = dns_lookup(e->family, e->raddr);
+	}
 
 	if (opts.json)
-		print_json(e, ts, laddr, raddr, cgroup, host);
+		print_json(e, ts, laddr, raddr, cgroup, container, host, pi);
 	else
-		print_text(e, ts, laddr, l6, raddr, r6, cgroup, host);
+		print_text(e, ts, laddr, l6, raddr, r6, cgroup, container, host, pi);
+}
+
+/* One record from the BPF side: the first byte says which kind. */
+static void handle_record(const void *data, size_t size)
+{
+	union {
+		struct event e;
+		struct ct_proc_event p;
+	} rec;
+
+	if (size < 1)
+		return;
+	if (*(const __u8 *)data == EV_PROC) {
+		if (size < sizeof(rec.p))
+			return;
+		memcpy(&rec.p, data, sizeof(rec.p));	/* may not be aligned */
+		proc_learn(&rec.p);
+	} else if (size >= sizeof(rec.e)) {
+		memcpy(&rec.e, data, sizeof(rec.e));
+		emit(&rec.e);
+	}
 }
 
 static int handle_event(void *ctx, void *data, size_t size)
 {
 	(void)ctx;
-	if (size >= sizeof(struct event))
-		emit(data);
+	handle_record(data, size);
 	return 0;
 }
 
 /*
- * DNS capture: packet sockets that receive a copy of incoming IP packets,
- * narrowed by the dns_filter BPF program to UDP source port 53. SOCK_DGRAM
- * strips the link-layer header, so packets start at the IP header on every
- * interface type. Protocol-specific packet sockets only see received packets,
- * never the ones this host sends.
+ * Name capture: packet sockets that receive a copy of some IP packets,
+ * narrowed by BPF socket filters to DNS responses (UDP source port 53) and
+ * TLS client hellos. SOCK_DGRAM strips the link-layer header, so packets
+ * start at the IP header on every interface type.
+ *
+ * The two DNS sockets are bound to one protocol each, which only delivers
+ * received packets. A client hello is something this host *sends*, and only
+ * an ETH_P_ALL socket is shown outgoing packets; the kernel then makes a
+ * (cheap, header-only) copy of every packet sent to offer it to the filter.
  */
-static int dns_fds[2] = { -1, -1 };
+enum { CAP_DNS4, CAP_DNS6, CAP_TLS, CAP_N };
 
-static void dns_close(void)
+static int cap_fds[CAP_N] = { -1, -1, -1 };
+
+static void cap_close(int first, int last)
 {
-	for (int i = 0; i < 2; i++) {
-		if (dns_fds[i] >= 0)
-			close(dns_fds[i]);
-		dns_fds[i] = -1;
+	for (int i = first; i <= last; i++) {
+		if (cap_fds[i] >= 0)
+			close(cap_fds[i]);
+		cap_fds[i] = -1;
 	}
 }
 
-/* prog_fd < 0 leaves the sockets unfiltered; dns_learn() still checks. */
-static int dns_open(int prog_fd)
+static int cap_open_one(int i, __u16 proto, int prog_fd)
 {
-	static const __u16 protos[2] = { ETH_P_IP, ETH_P_IPV6 };
-	int saved;
+	struct sockaddr_ll sll = {
+		.sll_family = AF_PACKET,
+		.sll_protocol = htons(proto),
+	};
 
-	for (int i = 0; i < 2; i++) {
-		struct sockaddr_ll sll = {
-			.sll_family = AF_PACKET,
-			.sll_protocol = htons(protos[i]),
-		};
+	/* Protocol 0 receives nothing: no packets until the filter is on. */
+	cap_fds[i] = socket(AF_PACKET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (cap_fds[i] < 0)
+		return -1;
+	if (setsockopt(cap_fds[i], SOL_SOCKET, SO_ATTACH_BPF, &prog_fd, sizeof(prog_fd)))
+		return -1;
+	return bind(cap_fds[i], (struct sockaddr *)&sll, sizeof(sll));
+}
 
-		/* Protocol 0 receives nothing: no packets until the filter is on. */
-		dns_fds[i] = socket(AF_PACKET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-		if (dns_fds[i] < 0)
-			goto fail;
-		if (prog_fd >= 0 && setsockopt(dns_fds[i], SOL_SOCKET, SO_ATTACH_BPF,
-					       &prog_fd, sizeof(prog_fd)))
-			goto fail;
-		if (bind(dns_fds[i], (struct sockaddr *)&sll, sizeof(sll)))
-			goto fail;
+static int cap_open(int first, int last, const __u16 *protos, int prog_fd)
+{
+	for (int i = first; i <= last; i++) {
+		if (cap_open_one(i, protos[i - first], prog_fd)) {
+			int saved = errno;
+
+			cap_close(first, last);
+			errno = saved;
+			return -1;
+		}
 	}
 	return 0;
-fail:
-	saved = errno;
-	dns_close();
-	errno = saved;
-	return -1;
 }
 
-static void dns_drain(void)
+static void cap_drain(void)
 {
-	uint8_t buf[4096];
+	uint8_t buf[8192];
 
-	for (int i = 0; i < 2; i++) {
-		if (dns_fds[i] < 0)
+	for (int i = 0; i < CAP_N; i++) {
+		if (cap_fds[i] < 0)
 			continue;
-		/* bounded, so a DNS flood cannot starve the event loop */
+		/* bounded, so a packet flood cannot starve the event loop */
 		for (int n = 0; n < 64; n++) {
-			ssize_t len = recv(dns_fds[i], buf, sizeof(buf), 0);
+			ssize_t len = recv(cap_fds[i], buf, sizeof(buf), 0);
 
 			if (len <= 0)
 				break;
-			dns_learn(buf, len);
+			if (i == CAP_TLS)
+				tls_learn(buf, len);
+			else
+				dns_learn(buf, len);
 		}
 	}
 }
 
 #define UDP_IDLE_NS (30 * NSEC_PER_SEC)		/* flow is over after this much silence */
-#define UDP_SWEEP_NS (5 * NSEC_PER_SEC)
+#define SWEEP_NS (5 * NSEC_PER_SEC)
 
-static void emit_udp_end(const struct udp_key *key, const struct udp_flow *f)
+static void emit_udp(__u8 type, const struct udp_key *key, const struct udp_flow *f)
 {
 	struct event e = {
-		.type = EV_UDP_END,
+		.type = type,
 		.proto = IPPROTO_UDP,
 		.dir = f->dir,
 		.family = key->family,
 		.pid = f->pid,
 		.uid = f->uid,
 		.cgroup_id = f->cgroup_id,
+		.proc_start = f->proc_start,
 		.lport = f->lport,
 		.rport = key->rport,
 		.bytes_tx = f->tx_bytes,
@@ -576,20 +752,30 @@ static void emit_udp_end(const struct udp_key *key, const struct udp_flow *f)
 	emit(&e);
 }
 
+/* True if a multiple of `interval` since `first` lies in (prev, now]. */
+static bool interval_passed(__u64 first, __u64 prev, __u64 now, __u64 interval)
+{
+	if (!interval || now <= first)
+		return false;
+	return (now - first) / interval > (prev > first ? (prev - first) / interval : 0);
+}
+
 /*
  * Report and remove UDP flows that have gone quiet (or all of them, on
  * shutdown). The kernel side only ever adds flows and bumps their counters.
+ * A flow that never goes quiet is reported every --interval instead.
  */
 static void udp_sweep(const struct conntrace_bpf *skel, bool all)
 {
 	static __u64 last_sweep;
 	int fd = bpf_map__fd(skel->maps.udp_flows);
-	__u64 now = now_ns();
+	__u64 now = now_ns(), prev = last_sweep;
+	__u64 interval = (__u64)opts.interval * NSEC_PER_SEC;
 	struct udp_key key, next;
 	struct udp_flow f;
 	bool more;
 
-	if (!all && now - last_sweep < UDP_SWEEP_NS)
+	if (!all && now - last_sweep < SWEEP_NS)
 		return;
 	last_sweep = now;
 
@@ -602,16 +788,233 @@ static void udp_sweep(const struct conntrace_bpf *skel, bool all)
 	for (int i = 0; more && i < 4 * UDP_FLOWS_MAX; i++) {
 		more = bpf_map_get_next_key(fd, &key, &next) == 0;
 
-		if (bpf_map_lookup_elem(fd, &key, &f) == 0 &&
-		    (all || (now > f.last_ns && now - f.last_ns >= UDP_IDLE_NS))) {
-			/* Atomic where supported (5.14+), so no datagram is lost
-			 * between reading the totals and removing the flow. */
-			if (bpf_map_lookup_and_delete_elem(fd, &key, &f) == 0 ||
-			    bpf_map_delete_elem(fd, &key) == 0)
-				emit_udp_end(&key, &f);
+		if (bpf_map_lookup_elem(fd, &key, &f) == 0) {
+			if (all || (now > f.last_ns && now - f.last_ns >= UDP_IDLE_NS)) {
+				/* Atomic where supported (5.14+), so no datagram is lost
+				 * between reading the totals and removing the flow. */
+				if (bpf_map_lookup_and_delete_elem(fd, &key, &f) == 0 ||
+				    bpf_map_delete_elem(fd, &key) == 0)
+					emit_udp(EV_UDP_END, &key, &f);
+			} else if (interval_passed(f.first_ns, prev, now, interval) &&
+				   now - f.last_ns < interval) {
+				/* still in use, and changed since the last update */
+				emit_udp(EV_UPDATE, &key, &f);
+			}
 		}
 		key = next;
 	}
+}
+
+/*
+ * UDP sockets bound to a chosen port become "listen" events once they have
+ * lasted this long; see struct udp_bind. Marking the socket as reported
+ * comes first: if it was destroyed in the meantime the update fails and
+ * nothing is logged, so a "listen" is always followed by its "listen_stop".
+ */
+#define UDP_BIND_SETTLE_NS (2 * NSEC_PER_SEC)
+
+static void udp_bind_sweep(const struct conntrace_bpf *skel)
+{
+	static __u64 last_sweep;
+	int fd = bpf_map__fd(skel->maps.udp_binds);
+	__u64 key, next, now = now_ns();
+	struct udp_bind b;
+	bool more;
+
+	if (now - last_sweep < SWEEP_NS)
+		return;
+	last_sweep = now;
+
+	more = bpf_map_get_next_key(fd, NULL, &key) == 0;
+	for (int i = 0; more && i < 4 * 16384; i++) {
+		more = bpf_map_get_next_key(fd, &key, &next) == 0;
+
+		if (bpf_map_lookup_elem(fd, &key, &b) == 0 && !b.reported &&
+		    now > b.bound_ns && now - b.bound_ns >= UDP_BIND_SETTLE_NS) {
+			b.reported = 1;
+			if (bpf_map_update_elem(fd, &key, &b, BPF_EXIST) == 0)
+				emit(&b.ev);
+		}
+		key = next;
+	}
+}
+
+/*
+ * Inbound attempts that reached no process. The BPF side counts them per
+ * remote address in the `blocked` map; a record is written once the address
+ * has been quiet for a while (or has kept going for a minute), so a scan of
+ * a thousand ports is one line.
+ */
+#define BLOCK_QUIET_NS (10 * NSEC_PER_SEC)
+#define BLOCK_MAX_NS (60 * NSEC_PER_SEC)
+
+static void emit_blocked(const struct block_key *k, const struct block_val *v)
+{
+	char ts[64], laddr[INET6_ADDRSTRLEN], raddr[INET6_ADDRSTRLEN];
+	const char *reason = k->reason == BLOCK_FIREWALL ? "firewall" : "closed_port";
+	const char *proto = k->proto == IPPROTO_TCP ? "tcp" : "udp";
+	unsigned int n = v->nports < BLOCK_PORTS ? v->nports : BLOCK_PORTS;
+	const char *host;
+	bool wanted = !opts.ports.n;
+
+	/* there is no process behind these, so a uid filter can never match */
+	if (opts.uids.n || (opts.no_loopback && is_loopback(k->family, k->raddr)))
+		return;
+	for (unsigned int i = 0; i < n; i++) {
+		if (list_has(&opts.xports, v->ports[i]))
+			return;
+		if (list_has(&opts.ports, v->ports[i]))
+			wanted = true;
+	}
+	if (!wanted)
+		return;
+
+	format_time(ts, sizeof(ts));
+	format_addr(k->family, v->laddr, laddr, sizeof(laddr));
+	format_addr(k->family, k->raddr, raddr, sizeof(raddr));
+	host = opts.no_dns ? NULL : dns_lookup(k->family, k->raddr);
+
+	if (opts.json) {
+		fprintf(out, "{\"time\":\"%s\",\"event\":\"blocked\",\"reason\":\"%s\",\"proto\":\"%s\","
+			"\"dir\":\"in\",\"laddr\":\"%s\",\"raddr\":\"%s\"",
+			ts, reason, proto, laddr, raddr);
+		if (host) {
+			fputs(",\"host\":", out);
+			json_string(out, host, 256);
+		}
+		fprintf(out, ",\"attempts\":%llu,\"ports\":[", (unsigned long long)v->count);
+		for (unsigned int i = 0; i < n; i++)
+			fprintf(out, "%s%u", i ? "," : "", v->ports[i]);
+		fprintf(out, "],\"more_ports\":%s,\"duration_ms\":%.3f}\n", v->more ? "true" : "false",
+			(v->last_ns > v->first_ns ? v->last_ns - v->first_ns : 0) / 1e6);
+		return;
+	}
+
+	fprintf(out, "%-28s %-12s %-5s %-7s %-6s %-16s %-28s <- %-28s %s attempts=%llu ports=",
+		ts, "blocked", proto, "-", "-", "-", laddr, raddr, reason,
+		(unsigned long long)v->count);
+	for (unsigned int i = 0; i < n; i++)
+		fprintf(out, "%s%u", i ? "," : "", v->ports[i]);
+	fprintf(out, "%s%s%s\n", v->more ? ",..." : "", host ? " host=" : "", host ? host : "");
+}
+
+static void blocked_sweep(const struct conntrace_bpf *skel, bool all)
+{
+	static __u64 last_sweep;
+	int fd = bpf_map__fd(skel->maps.blocked);
+	struct block_key key, next;
+	__u64 now = now_ns();
+	struct block_val v;
+	bool more;
+
+	if (!all && now - last_sweep < SWEEP_NS)
+		return;
+	last_sweep = now;
+
+	/* same walk as udp_sweep() */
+	more = bpf_map_get_next_key(fd, NULL, &key) == 0;
+	for (int i = 0; more && i < 4 * BLOCKED_MAX; i++) {
+		more = bpf_map_get_next_key(fd, &key, &next) == 0;
+
+		if (bpf_map_lookup_elem(fd, &key, &v) == 0 &&
+		    (all || (now > v.last_ns && now - v.last_ns >= BLOCK_QUIET_NS) ||
+		     (now > v.first_ns && now - v.first_ns >= BLOCK_MAX_NS))) {
+			if (bpf_map_lookup_and_delete_elem(fd, &key, &v) == 0 ||
+			    bpf_map_delete_elem(fd, &key) == 0)
+				emit_blocked(&key, &v);
+		}
+		key = next;
+	}
+}
+
+/*
+ * One pass of the BPF socket walker (walk_sockets in conntrace.bpf.c): set
+ * what it should do, then read what it found. The read returns the same
+ * records the ring buffer carries, back to back.
+ *
+ * WALK_LISTEN reports a listening socket once for each process that holds
+ * it open, but a process can hold the same socket under several descriptors;
+ * those repeats are dropped here.
+ */
+struct seen_listener {
+	__u32 pid;
+	__u16 lport, family;
+	__u8 proto;
+	__u8 laddr[16];
+};
+
+static void walk(struct conntrace_bpf *skel, struct ring_buffer *rb, enum walk_mode mode)
+{
+	static _Alignas(8) char buf[1 << 16];
+	static struct seen_listener seen[4096];
+	size_t have = 0, nseen = 0;
+	int fd, again = 0;
+
+	if (!skel->links.walk_sockets)
+		return;
+
+	skel->bss->walk_mode = mode;
+	fd = bpf_iter_create(bpf_link__fd(skel->links.walk_sockets));
+	if (fd < 0) {
+		fprintf(stderr, "warning: cannot walk open sockets: %s\n", strerror(errno));
+		skel->bss->walk_mode = WALK_OFF;
+		return;
+	}
+
+	for (;;) {
+		ssize_t n = read(fd, buf + have, sizeof(buf) - have);
+		size_t off = 0;
+
+		if (n < 0) {
+			/* EAGAIN: the kernel pauses after a long stretch without
+			 * output; reading again carries on from there */
+			if ((errno == EAGAIN || errno == EINTR) && ++again < 10000)
+				continue;
+			fprintf(stderr, "warning: walking open sockets stopped: %s\n",
+				strerror(errno));
+			break;
+		}
+		if (n == 0)
+			break;
+		have += n;
+
+		/* A hook may have described a process while the walker ran; take
+		 * that in first so the walker's own events can use it. */
+		ring_buffer__consume(rb);
+
+		while (have - off >= 1) {
+			bool proc = (__u8)buf[off] == EV_PROC;
+			size_t size = proc ? sizeof(struct ct_proc_event) : sizeof(struct event);
+			struct event e;
+
+			if (have - off < size)
+				break;
+			if (mode == WALK_LISTEN && !proc) {
+				struct seen_listener l = {};
+				bool dup = false;
+
+				memcpy(&e, buf + off, sizeof(e));
+				l.pid = e.pid;
+				l.lport = e.lport;
+				l.family = e.family;
+				l.proto = e.proto;
+				memcpy(l.laddr, e.laddr, sizeof(l.laddr));
+				for (size_t i = 0; i < nseen && !dup; i++)
+					dup = !memcmp(&seen[i], &l, sizeof(l));
+				if (!dup && nseen < sizeof(seen) / sizeof(seen[0]))
+					seen[nseen++] = l;
+				if (!dup)
+					handle_record(buf + off, size);
+			} else {
+				handle_record(buf + off, size);
+			}
+			off += size;
+		}
+		memmove(buf, buf + off, have - off);
+		have -= off;
+	}
+	close(fd);
+	skel->bss->walk_mode = WALK_OFF;
 }
 
 /* SIGHUP: logrotate has moved the file away, start a new one at the same path. */
@@ -669,9 +1072,33 @@ static int kfunc_nargs(const struct btf *btf, const char *name)
 	return t ? (int)btf_vlen(t) : -1;
 }
 
+/* Number of arguments a tracepoint passes, or -1 if it is not in BTF. */
+static int tp_nargs(const struct btf *btf, const char *name)
+{
+	const struct btf_type *t;
+	char type[128];
+	int id;
+
+	if (!btf)
+		return -1;
+	/* typedef void (*btf_trace_<name>)(void *ctx, <arguments>); */
+	snprintf(type, sizeof(type), "btf_trace_%s", name);
+	id = btf__find_by_name_kind(btf, type, BTF_KIND_TYPEDEF);
+	if (id < 0)
+		return -1;
+	t = btf__type_by_id(btf, btf__type_by_id(btf, id)->type);	/* pointer */
+	if (!t || !btf_is_ptr(t))
+		return -1;
+	t = btf__type_by_id(btf, t->type);				/* function */
+	if (!t || !btf_is_func_proto(t))
+		return -1;
+	return (int)btf_vlen(t) - 1;
+}
+
 /*
  * Several hooks exist in one variant per kernel function signature (see
- * conntrace.bpf.c). Enable the ones that fit this kernel and these options.
+ * conntrace.bpf.c), and some need kernel features that older kernels lack.
+ * Enable the ones that fit this kernel and these options.
  */
 static void select_programs(struct conntrace_bpf *skel)
 {
@@ -681,6 +1108,8 @@ static void select_programs(struct conntrace_bpf *skel)
 	int accept_args = kfunc_nargs(btf, "inet_csk_accept");
 	int recv_args = kfunc_nargs(btf, "udp_recvmsg");
 	int recv6_args = kfunc_nargs(btf, "udpv6_recvmsg");
+	bool walker = kfunc_nargs(btf, "bpf_iter_task_file") >= 0;
+	bool drops = !opts.no_blocked && tp_nargs(btf, "kfree_skb") >= 3;
 
 	if (recv6_args < 0)	/* IPv6 built as a module: same protocol op signature */
 		recv6_args = recv_args;
@@ -701,12 +1130,53 @@ static void select_programs(struct conntrace_bpf *skel)
 		fprintf(stderr, "warning: received UDP is not tracked: unrecognised "
 			"udp_recvmsg() signature on this kernel\n");
 
+	/* UDP sockets bound to a chosen port, and their closing */
+	bpf_program__set_autoload(skel->progs.bind4_exit,
+				  udp && kfunc_nargs(btf, "inet_bind") == 3);
+	bpf_program__set_autoload(skel->progs.bind6_exit,
+				  udp6 && kfunc_nargs(btf, "inet6_bind") == 3);
+	bpf_program__set_autoload(skel->progs.udp4_destroy,
+				  udp && kfunc_nargs(btf, "udp_destroy_sock") == 1);
+	bpf_program__set_autoload(skel->progs.udp6_destroy,
+				  udp6 && kfunc_nargs(btf, "udpv6_destroy_sock") == 1);
+
+	/* Linux 5.8 */
+	bpf_program__set_autoload(skel->progs.walk_sockets, walker);
+	if (!walker)
+		fprintf(stderr, "warning: this kernel cannot list open sockets: connections "
+			"and listeners that already exist are not logged, and open "
+			"connections are only reported when they close\n");
+
+	/* The drop reason argument arrived in Linux 5.17. A blocked attempt has
+	 * no process, so it can never match --pid. */
+	if (!drops && !opts.no_blocked)
+		fprintf(stderr, "warning: blocked connection attempts are not logged: "
+			"this kernel does not say why it drops a packet\n");
+	bpf_program__set_autoload(skel->progs.on_drop, drops && !opts.pid);
+	opts.no_blocked = !drops || opts.pid;
+
 	bpf_program__set_autoload(skel->progs.dns_filter, !opts.no_dns);
+	bpf_program__set_autoload(skel->progs.tls_filter, !opts.no_dns && !opts.no_sni);
 
 	btf__free(btf);
 }
 
-enum { OPT_PORT = 256, OPT_XPORT, OPT_UID, OPT_XUID };
+/* The range of ports the kernel assigns to sockets that did not ask for one. */
+static void read_port_range(__u16 *lo, __u16 *hi)
+{
+	FILE *f = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+	unsigned int a, b;
+
+	if (!f)
+		return;
+	if (fscanf(f, "%u %u", &a, &b) == 2 && a && a <= b && b <= 65535) {
+		*lo = a;
+		*hi = b;
+	}
+	fclose(f);
+}
+
+enum { OPT_PORT = 256, OPT_XPORT, OPT_UID, OPT_XUID, OPT_NO_SNI };
 
 int main(int argc, char **argv)
 {
@@ -714,8 +1184,13 @@ int main(int argc, char **argv)
 		{ "pid", required_argument, NULL, 'p' },
 		{ "json", no_argument, NULL, 'j' },
 		{ "output", required_argument, NULL, 'o' },
+		{ "interval", required_argument, NULL, 'i' },
 		{ "no-udp", no_argument, NULL, 'U' },
-		{ "no-dns", no_argument, NULL, 'N' },
+		{ "no-blocked", no_argument, NULL, 'B' },
+		{ "no-names", no_argument, NULL, 'N' },
+		{ "no-dns", no_argument, NULL, 'N' },	/* its name before TLS was added */
+		{ "no-sni", no_argument, NULL, OPT_NO_SNI },
+		{ "no-containers", no_argument, NULL, 'C' },
 		{ "exclude-loopback", no_argument, NULL, 'L' },
 		{ "port", required_argument, NULL, OPT_PORT },
 		{ "exclude-port", required_argument, NULL, OPT_XPORT },
@@ -725,14 +1200,18 @@ int main(int argc, char **argv)
 		{ "help", no_argument, NULL, 'h' },
 		{},
 	};
+	static const __u16 dns_protos[2] = { ETH_P_IP, ETH_P_IPV6 }, tls_protos[1] = { ETH_P_ALL };
 	struct sigaction sa = { .sa_handler = on_signal };
 	struct ring_buffer *rb = NULL;
 	struct conntrace_bpf *skel;
-	struct pollfd pfds[3];
+	struct pollfd pfds[1 + CAP_N];
+	__u64 last_walk, interval_ns;
 	int npfds = 0;
 	int c, err;
 
-	while ((c = getopt_long(argc, argv, "p:jo:UNLvh", long_opts, NULL)) != -1) {
+	opts.interval = 300;
+
+	while ((c = getopt_long(argc, argv, "p:jo:i:UBNCLvh", long_opts, NULL)) != -1) {
 		struct u32_list *list = NULL;
 
 		switch (c) {
@@ -747,10 +1226,24 @@ int main(int argc, char **argv)
 			opts.pid = pid;
 			break;
 		}
+		case 'i': {
+			char *end;
+			long secs = strtol(optarg, &end, 10);
+
+			if (*end || end == optarg || secs < 0 || secs > 86400 * 365) {
+				fprintf(stderr, "invalid interval: %s\n", optarg);
+				return 2;
+			}
+			opts.interval = secs;
+			break;
+		}
 		case 'j': opts.json = true; break;
 		case 'o': opts.output = optarg; break;
 		case 'U': opts.no_udp = true; break;
+		case 'B': opts.no_blocked = true; break;
 		case 'N': opts.no_dns = true; break;
+		case OPT_NO_SNI: opts.no_sni = true; break;
+		case 'C': opts.no_containers = true; break;
 		case 'L': opts.no_loopback = true; break;
 		case OPT_PORT: list = &opts.ports; break;
 		case OPT_XPORT: list = &opts.xports; break;
@@ -774,6 +1267,7 @@ int main(int argc, char **argv)
 		usage(argv[0]);
 		return 2;
 	}
+	interval_ns = (__u64)opts.interval * NSEC_PER_SEC;
 
 	out = stdout;
 	if (opts.output) {
@@ -802,6 +1296,8 @@ int main(int argc, char **argv)
 	}
 
 	skel->rodata->target_pid = opts.pid;
+	skel->rodata->update_interval_ns = interval_ns;
+	read_port_range(&skel->rodata->eph_lo, &skel->rodata->eph_hi);
 
 	select_programs(skel);
 
@@ -825,19 +1321,34 @@ int main(int argc, char **argv)
 	}
 
 	/* Hostnames are a nicety: carry on without them if capture is refused. */
-	if (!opts.no_dns && dns_open(bpf_program__fd(skel->progs.dns_filter))) {
+	if (!opts.no_dns && cap_open(CAP_DNS4, CAP_DNS6, dns_protos,
+				     bpf_program__fd(skel->progs.dns_filter))) {
 		fprintf(stderr, "warning: no hostnames, cannot capture DNS responses: %s\n",
 			strerror(errno));
 		opts.no_dns = true;
 	}
+	if (!opts.no_dns && !opts.no_sni &&
+	    cap_open(CAP_TLS, CAP_TLS, tls_protos, bpf_program__fd(skel->progs.tls_filter)))
+		fprintf(stderr, "warning: no hostnames from TLS, cannot capture handshakes: %s\n",
+			strerror(errno));
 
 	pfds[npfds++] = (struct pollfd){ .fd = ring_buffer__epoll_fd(rb), .events = POLLIN };
-	for (int i = 0; i < 2; i++)
-		if (dns_fds[i] >= 0)
-			pfds[npfds++] = (struct pollfd){ .fd = dns_fds[i], .events = POLLIN };
+	for (int i = 0; i < CAP_N; i++)
+		if (cap_fds[i] >= 0)
+			pfds[npfds++] = (struct pollfd){ .fd = cap_fds[i], .events = POLLIN };
 
 	if (!opts.json)
 		print_header();
+
+	/*
+	 * The hooks are live, so nothing new is missed from here on. Now pick
+	 * up what was already there: listeners first, because knowing which
+	 * ports are listened on is how an existing connection's direction is
+	 * told.
+	 */
+	walk(skel, rb, WALK_LISTEN);
+	walk(skel, rb, WALK_ADOPT);
+	last_walk = now_ns();
 
 	while (!exiting) {
 		if (poll(pfds, npfds, 200) < 0 && errno != EINTR) {
@@ -846,8 +1357,9 @@ int main(int argc, char **argv)
 			break;
 		}
 
-		/* DNS first: a response always precedes the connection it leads to. */
-		dns_drain();
+		/* Names first: a DNS response always precedes the connection it
+		 * leads to. */
+		cap_drain();
 		err = ring_buffer__consume(rb);
 		if (err < 0 && err != -EINTR) {
 			fprintf(stderr, "reading events failed: %s\n", strerror(-err));
@@ -855,8 +1367,16 @@ int main(int argc, char **argv)
 		}
 		err = 0;
 
-		if (!opts.no_udp)
+		if (!opts.no_udp) {
 			udp_sweep(skel, false);
+			udp_bind_sweep(skel);
+		}
+		if (!opts.no_blocked)
+			blocked_sweep(skel, false);
+		if (interval_ns && now_ns() - last_walk >= interval_ns) {
+			walk(skel, rb, WALK_UPDATE);
+			last_walk = now_ns();
+		}
 		if (reopen) {
 			reopen = 0;
 			reopen_output();
@@ -864,16 +1384,21 @@ int main(int argc, char **argv)
 		report_drops(skel);
 	}
 
-	/* Flows still open at shutdown would otherwise never be reported. */
+	/* Whatever is still open would otherwise never have its totals logged. */
+	cap_drain();
+	ring_buffer__consume(rb);
+	walk(skel, rb, WALK_FINAL);
 	if (!opts.no_udp)
 		udp_sweep(skel, true);
+	if (!opts.no_blocked)
+		blocked_sweep(skel, true);
 
 	if (skel->bss->dropped)
 		fprintf(stderr, "warning: %llu events dropped in total (ring buffer full)\n",
 			(unsigned long long)skel->bss->dropped);
 
 cleanup:
-	dns_close();
+	cap_close(0, CAP_N - 1);
 	ring_buffer__free(rb);
 	conntrace_bpf__destroy(skel);
 	if (out && out != stdout)

@@ -23,8 +23,12 @@ LIBBPF_LIBS   := $(shell pkg-config --libs libbpf 2>/dev/null)
 PREFIX  ?= /usr/local
 UNITDIR ?= /etc/systemd/system
 
-.PHONY: all clean install
+.PHONY: all clean install check
 all: conntrace
+
+# End-to-end test in a throwaway VM (no root needed); see tests/run.sh.
+check:
+	tests/run.sh host
 
 # conntrace.service expects the binary in /usr/local/bin (the default PREFIX).
 install: conntrace conntrace-map conntrace.service conntrace.logrotate
@@ -50,8 +54,11 @@ $(OUT)/conntrace.bpf.o: conntrace.bpf.c conntrace.h $(OUT)/vmlinux.h
 $(OUT)/conntrace.skel.h: $(OUT)/conntrace.bpf.o
 	$(BPFTOOL) gen skeleton $< > $@
 
-conntrace: conntrace.c dns.c dns.h conntrace.h $(OUT)/conntrace.skel.h
-	$(CC) $(CFLAGS) -I$(OUT) $(LIBBPF_CFLAGS) conntrace.c dns.c -o $@ $(LIBBPF_LIBS)
+SRCS := conntrace.c dns.c tls.c container.c
+HDRS := conntrace.h dns.h tls.h container.h
+
+conntrace: $(SRCS) $(HDRS) $(OUT)/conntrace.skel.h
+	$(CC) $(CFLAGS) -I$(OUT) $(LIBBPF_CFLAGS) $(SRCS) -o $@ $(LIBBPF_LIBS)
 
 clean:
 	rm -rf $(OUT) conntrace

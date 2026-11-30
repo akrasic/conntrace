@@ -65,7 +65,7 @@ static struct slot *slot_for(int family, const uint8_t key[16])
 	return &cache[h & (SLOTS - 1)];
 }
 
-static void cache_put(int family, const uint8_t *addr, const char *name)
+void dns_remember(int family, const uint8_t *addr, const char *name)
 {
 	uint8_t key[16];
 	struct slot *s;
@@ -213,9 +213,9 @@ static void parse_response(const uint8_t *m, size_t n)
 			return;
 
 		if (class == CLASS_IN && type == TYPE_A && rdlen == 4)
-			cache_put(AF_INET, m + pos, name);
+			dns_remember(AF_INET, m + pos, name);
 		else if (class == CLASS_IN && type == TYPE_AAAA && rdlen == 16)
-			cache_put(AF_INET6, m + pos, name);
+			dns_remember(AF_INET6, m + pos, name);
 		pos += rdlen;
 	}
 }

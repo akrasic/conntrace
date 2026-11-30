@@ -1,0 +1,8 @@
+# Loaded inside the test VM: two ports the firewall silently drops.
+table ip conntrace_test {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 7001 drop
+		udp dport 7002 drop
+	}
+}

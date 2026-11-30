@@ -13,6 +13,9 @@
  */
 void dns_learn(const uint8_t *pkt, size_t len);
 
+/* Remember `name` for an address learnt some other way (see tls.c). */
+void dns_remember(int family, const uint8_t *addr, const char *name);
+
 /*
  * Name most recently resolved to this address, or NULL. `family` is AF_INET
  * (4 address bytes) or AF_INET6 (16); v4-mapped IPv6 is treated as IPv4.
