@@ -4,6 +4,8 @@
 #
 #   tests/run.sh host             this machine's kernel and toolchain
 #   tests/run.sh debian           Debian 13's kernel, clang and libbpf
+#   tests/run.sh deb              the binary from dist/conntrace_*.deb (make deb),
+#                                 on Debian 13's kernel
 #   tests/run.sh debian capdrop   ... with only the systemd unit's capabilities
 #   tests/run.sh debian many      ... stress: 3000 sockets open before start
 #   tests/run.sh debian minimal   ... every optional feature switched off
@@ -63,7 +65,7 @@ host)
 	kernel=/usr/lib/modules/$(uname -r)/vmlinuz
 	modules "/usr/lib/modules/$(uname -r)"
 	;;
-debian)
+debian|deb)
 	D="$C/debian"; mkdir -p "$D"
 	docker image inspect $image > /dev/null 2>&1 || docker build -q -t $image "$T" > /dev/null
 	if [ ! -f "$D/linux-image.deb" ]; then
@@ -96,10 +98,20 @@ debian)
 		boot "$D/vmlinuz" "$C/btfroot" "" -debugcon "file:$D/vmlinux.btf" > /dev/null
 		rm -rf "$C/btfroot"
 	fi
-	docker run --rm -v "$P:/src:ro" -v "$D:/deb:ro" -v "$stage:/out" $image sh -c '
-		cp -r /src /build && cd /build && rm -rf build conntrace tests/.cache
+	if [ "$target" = deb ]; then
+		pkg=$(ls -t "$P"/dist/conntrace_*.deb 2>/dev/null | head -1)
+		[ -n "$pkg" ] || { echo "no package in dist/: run make deb first" >&2; exit 1; }
+		echo "testing $(basename "$pkg")" >&2
+		build="dpkg-deb --fsys-tarfile /pkg.deb | tar -xO ./usr/bin/conntrace > conntrace && chmod +x conntrace"
+	else
+		pkg=/dev/null
+		build="PATH=/usr/local/bin:/usr/bin:/bin make VMLINUX_BTF=/deb/vmlinux.btf"
+	fi
+	docker run --rm -v "$P:/src:ro" -v "$D:/deb:ro" -v "$stage:/out" -v "$pkg:/pkg.deb:ro" \
+		-e BUILD="$build" $image sh -c '
+		cp -r /src /build && cd /build && rm -rf build conntrace tests/.cache dist
 		libs() { for l in $(ldd "$1" | awk "/=> \\//{print \$3}"); do cp -L "$l" /out/lib/; done; }
-		PATH=/usr/local/bin:/usr/bin:/bin make VMLINUX_BTF=/deb/vmlinux.btf > /out/build.log 2>&1; rc=$?
+		sh -c "$BUILD" > /out/build.log 2>&1; rc=$?
 		if [ $rc -eq 0 ]; then
 			cp conntrace /out/ && libs conntrace && cp /usr/sbin/nft /out/nft && libs /usr/sbin/nft
 			cp -L /lib64/ld-linux-x86-64.so.2 /out/lib/
@@ -110,7 +122,7 @@ debian)
 	modules "$D/modules"
 	;;
 *)
-	sed -n '2,15p' "$0"; exit 2 ;;
+	sed -n '2,17p' "$0"; exit 2 ;;
 esac
 
 gcc -O1 -static -pthread -o "$stage/init" "$T/init.c"

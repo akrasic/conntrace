@@ -102,10 +102,35 @@ sudo systemctl enable --now conntrace
 ```
 
 This installs the binary and `conntrace-map` to `/usr/local/bin`, a systemd
-unit, and a logrotate rule. The service writes JSON to
+unit, and a logrotate rule (`sudo make uninstall` removes them). The service
+writes JSON to
 `/var/log/conntrace/conntrace.jsonl`, rotated daily and kept for 14 days. It
 runs with only the three capabilities listed above and a read-only view of the
 rest of the system.
+
+### As a Debian package
+
+```sh
+make deb
+```
+
+This writes `conntrace_<version>_<arch>.deb` to `dist/`. On Debian or Ubuntu
+it builds directly and needs the build dependencies (`sudo apt build-dep .`).
+On any other system it builds inside a Debian 13 container and needs only
+Docker. `DEB_IMAGE=debian:forky make deb` targets another release.
+
+```sh
+sudo apt install ./dist/conntrace_*.deb
+```
+
+The package installs to `/usr/bin` and enables and starts the service.
+`apt remove conntrace` stops and removes it; `apt purge conntrace` also
+deletes the logs. The version number is the first line of `debian/changelog`.
+
+A machine that already has a `make install` copy should run
+`sudo systemctl stop conntrace && sudo make uninstall` first: the unit file
+that `make install` places in `/etc/systemd/system` would otherwise take
+precedence over the packaged one.
 
 ## The log
 

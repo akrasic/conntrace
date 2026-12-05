@@ -1,0 +1,31 @@
+Source: conntrace
+Section: net
+Priority: optional
+Maintainer: Antun Krasic <antun@martuna.co>
+Build-Depends: debhelper-compat (= 13),
+               bpftool,
+               clang,
+               libbpf-dev,
+               linux-bpf-dev,
+               pkgconf
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: conntrace
+Architecture: linux-any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Recommends: logrotate, python3
+Description: log every network connection with the process behind it
+ conntrace records each TCP connection and UDP flow a machine makes or
+ receives, together with the process, executable, user and container or
+ systemd unit responsible, the remote hostname where one was seen, and the
+ amount of data moved. It also logs listening ports and inbound attempts
+ that reached no process.
+ .
+ It uses eBPF to observe the kernel's socket layer, so it needs no changes
+ to applications and does not sit in the network path. Output is a table or
+ JSON lines. The package runs it as a service that writes to
+ /var/log/conntrace/conntrace.jsonl.
+ .
+ conntrace-map, included, draws an interactive HTML traffic map from the
+ log and needs Python 3.
